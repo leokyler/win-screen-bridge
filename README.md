@@ -1,0 +1,172 @@
+# win-screen-bridge
+
+**English** | [简体中文](README.zh-CN.md)
+
+Capture a Windows application window over HTTP and send mouse clicks using image coordinates. The service runs on an interactive Windows desktop. The client can run on the same computer, in WSL2, or on another trusted host.
+
+**Each instance binds to one window.** The service locates the window, captures frames, checks whether clicks are allowed, and sends input. Your client interprets each frame, decides what to do, and checks the next frame to verify the result. To use the bridge with another application, select its window and operating modes. Application-specific logic stays in the client.
+
+| Use case | Recommended settings | Client workflow |
+|---|---|---|
+| Monitoring and OCR | `screen` + `disabled` | Capture frames periodically to read text or detect UI changes |
+| Fixed-area capture | `region` + `disabled` | Read only a dashboard value or preview pane |
+| Desktop UI testing | `screen` + `mouse` | Locate a button in a frame, click it, and check the result |
+| Native controls | `window` + `message` | Send messages to a control to test application compatibility |
+| Offline client debugging | `--replay` | Run recognition on saved images without interacting with the desktop |
+
+Version 0.2.0 supports one frame per request and single left or right clicks. For continuous monitoring, request the next frame as needed.
+
+## Quick start
+
+### 1. Install dependencies and find the target window
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) on Windows, open the target application, and run these commands from the project root.
+
+```powershell
+uv sync
+uv run win-screen-bridge windows
+```
+
+The project supports Python 3.11 or later. The default in `.python-version` is 3.14. The `uv sync` command uses `uv.lock` to populate the local `.venv` with runtime and development dependencies, including Pillow and pytest. The `uv run` command uses this environment automatically.
+
+The `windows` command lists each window's handle, client-area origin in screen coordinates, client-area dimensions, and title. The client area displays application content and usually excludes the title bar and borders. Choose a title substring that uniquely identifies the target. The service refuses to start if no window matches or if multiple windows match.
+
+### 2. Start in read-only mode
+
+This example assumes an editor window with `Example.txt` in its title. Replace it with the title substring you found above.
+
+```powershell
+uv run win-screen-bridge serve --window "Example.txt" --click-mode disabled
+```
+
+The service listens on `http://127.0.0.1:18765` by default. Leave it running and keep the entire target window visible. Open another PowerShell window to check the status and save your first frame. This example assumes a local service with no token configured.
+
+```powershell
+$base = "http://127.0.0.1:18765"
+Invoke-RestMethod "$base/status"
+curl.exe -f "$base/frame" -o frame.png -w "HTTP %{http_code}"
+```
+
+If you get `200`, open `frame.png` to check the image. A `204` means no new frame is available. Check whether another window covers the target. In read-only mode, `click_allowed` is `false` and `reason` is `click_disabled`. Frame capture still works.
+
+### 3. Enable clicks if needed
+
+Press Ctrl+C in the service window, then restart with your preferred click mode. The defaults are `screen` and `mouse`, which use the system cursor for clicks.
+
+```powershell
+uv run win-screen-bridge serve --window "Example.txt" --click-mode mouse
+```
+
+Place the cursor inside the target's client area and make sure the window is unobstructed. Have your client query `/status`, fetch `/frame`, submit image coordinates to `/click`, and fetch another frame to verify the result. If the target closes, restart the service to select a new target. It will never automatically switch to another window with the same title.
+
+Run `uv run win-screen-bridge serve --help` for all options.
+
+## Pausing clicks
+
+Both `mouse` and `message` enforce two safeguards. Neither can be disabled.
+
+1. **Clicks are blocked when another window covers the target.** Even a visible top-level window overlapping one corner blocks clicks. Fixed-region mode checks the entire window bound at startup, including areas outside the selected region.
+2. **Clicks are blocked when the system cursor is outside the target area.** The target area is the client area for `screen` and `window`, or the fixed rectangle for `region`. You can still capture frames while the cursor is outside. The service will never pull the cursor back into the area.
+
+Once you remove the obstruction and move the cursor back inside, the next request can proceed. The service discards rejected clicks without queuing or retrying them. **Automated clicks can occur while you work manually inside the target area.** The service does not check keyboard idle time or restore cursor position or focus. In `mouse` mode, clicks move the system cursor and may activate the window.
+
+**Emergency stop** — Hold Esc or F12 until `/status` reports `emergency_stopped: true`. The service polls these keys independently, attempts to release any held mouse button, and keeps blocking clicks after you release the key. Press Ctrl+C and restart the service to clear the stop.
+
+The service checks the visible bounding rectangles of top-level windows, so transparent or irregularly shaped overlays can also block clicks. It checks before moving the cursor and again before pressing the button. Windows can change between a check and input delivery. Do not rely on these checks to protect sensitive desktop operations.
+
+## Capture and click modes
+
+| Option | Behavior |
+|---|---|
+| `--capture-mode screen` | Captures the client area from the screen and follows the window as it moves. Returns no frame when covered. |
+| `--capture-mode window` | Uses PrintWindow to request a rendering of the client area, even when covered. Some applications may return a black image. |
+| `--capture-mode region --region X Y W H` | Captures a fixed screen rectangle in physical pixels. Coordinates can be negative. The rectangle stays in place when the window moves. |
+| `--click-mode mouse` | Uses the system cursor and SendInput. The default button hold time is 35 ms. |
+| `--click-mode message` | Posts button-down and button-up messages to the window or child control at the specified point without moving the cursor. Applications may ignore messages or change focus. There is no fallback to system clicks. |
+| `--click-mode disabled` | Allows only capture and queries. |
+
+### Fixed regions and image coordinates
+
+To monitor a 400 × 600 pixel preview pane, first use `windows` to locate the client area. In this example, the entire rectangle from (1100, 160) through (1499, 759) must fit inside it.
+
+```powershell
+uv run win-screen-bridge serve --window "Dashboard" --capture-mode region --region 1100 160 400 600 --click-mode disabled
+```
+
+The region must fit entirely inside the bound window's client area at startup and during use. If the window moves away, the service stops capturing and clicking that region even if another application takes its place.
+
+**The `--region` option uses screen coordinates. The `/click` endpoint uses coordinates in the original frame.** Here, image position (0, 0) maps to screen position (1100, 160). With clicks enabled, submit `{"x": 42, "y": 70}` to click screen position (1142, 230). If you resize the image for recognition, convert the coordinates back to the original image dimensions before submitting them.
+
+## Access control
+
+Keep the loopback address for local access. Try it first with WSL2 mirrored networking as well. Binding to a non-loopback address requires a bearer token. Set it via `WIN_SCREEN_BRIDGE_TOKEN` or `--token`. You can also enable authentication locally. Once enabled, every endpoint requires `Authorization: Bearer <token>`.
+
+```powershell
+# First set WIN_SCREEN_BRIDGE_TOKEN in this process to a securely generated random token.
+uv run win-screen-bridge serve --window "Target title" --host 0.0.0.0 --port 18765
+```
+
+Binding to `0.0.0.0` listens on all IPv4 interfaces. Prefer a specific interface address and restrict source addresses in your firewall. The service uses plain HTTP, so tokens, window titles, and frames travel unencrypted. Use an encrypted tunnel across untrusted networks. Never expose the service directly to the public internet.
+
+## HTTP API
+
+| Route | Response or behavior |
+|---|---|
+| `GET /health` | Reports service availability, version, bound target, and emergency stop state. The service can remain online after the target closes. |
+| `GET /status` | For a live window, also reports `target_available`, `area`, `capture_mode`, `click_mode`, `click_allowed`, and `reason`. If the target is unavailable, `ok` is false. |
+| `GET /windows` | Lists titles, handles, client-area origins, and dimensions for all visible windows, including other applications. |
+| `GET /frame?format=png` | Returns PNG by default. Use `format=jpeg&quality=85` for JPEG. Headers include `X-Frame-Width`, `X-Frame-Height`, and `X-Emergency-Stop`. If no frame is available, returns 204 with the emergency stop header. |
+| `POST /click` | Requests one click. Requires an `application/json` body of at most 4096 bytes. |
+
+### Handling click results
+
+Send JSON like the following to `POST /click`. Choose coordinates from the current frame.
+
+```json
+{"x": 42, "y": 70, "button": "left", "label": "confirm"}
+```
+
+Both `x` and `y` must be nonnegative integers within the image. The optional `button` defaults to `left` and also accepts `right`. The `label` field is optional. Status reflects only the instant of the query. The service checks conditions again when processing a click.
+
+**HTTP 200 can still mean a click was rejected.** Check `emergency_stopped` first, then `ok`. For example, moving the cursor outside the target area produces this response.
+
+```json
+{"ok": false, "emergency_stopped": false, "reason": "cursor_outside"}
+```
+
+| HTTP status or reason | Client action |
+|---|---|
+| Click response with 200 and `ok: true` | Input was sent. Check the next frame to see whether the application responded. |
+| 200 with `emergency_stopped: true` | Stop requesting clicks until the service is restarted locally. |
+| `cursor_outside`, `target_covered`, `busy`, `target_changed`, `cursor_moved` | Discard the pending action. When conditions recover, fetch a fresh frame and decide again. |
+| `click_disabled`, `move_failed`, `input_failed`, `release_failed` | Check the mode and input permissions. A failed release triggers a persistent emergency stop. Check the mouse button state manually. |
+| 400 / 413 / 415 | Check coordinates, body size, and Content-Type. |
+| 401 | Check the token. |
+| 503 | The target is gone or hidden, the region extends beyond the target, or capture is busy. Check `reason` and query status. |
+| 504 | Capture exceeded the 3-second timeout. A new capture cannot start until the previous one exits. Restart the service if it remains stuck. |
+
+## Testing with saved images
+
+Put test images in `.\frames` in filename order, then start a separate replay service. You can also list multiple files after `--replay` in playback order.
+
+```powershell
+uv run win-screen-bridge serve --replay .\frames
+```
+
+Each `/frame` request reads the next image. After the last image, the service returns 204. During replay, `/click` returns simulated results and `/windows` returns an empty list. Omitting the image path causes an error.
+
+## Running tests
+
+```powershell
+uv run pytest -q
+```
+
+Tests mock input calls. To verify live Windows capture, set `$env:BRIDGE_TEST_WINDOWS = "1"` before running the tests. The tests briefly display two small color patches without sending real clicks.
+
+## Future work
+
+Each service currently binds to one window. A future multi-window service could maintain a list of authorized targets, select windows by ID, serialize access to the system mouse, and manage emergency stops centrally. For now, avoid running multiple instances that can control the system mouse at the same time.
+
+## License
+
+[MIT License](LICENSE)

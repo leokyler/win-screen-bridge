@@ -1,0 +1,275 @@
+"""Exercise the real policy with all desktop input replaced by a mock."""
+import http.client
+import json
+import threading
+from unittest.mock import Mock, call
+
+from PIL import Image
+import pytest
+
+from win_screen_bridge import win32_capture as cap
+from win_screen_bridge.cli import build_parser, main
+from win_screen_bridge.server import BridgeServer
+
+
+@pytest.fixture
+def desktop(monkeypatch):
+    api = Mock()
+    api.owner.return_value = (7, 8)
+    api.title.return_value = "fixture"
+    api.windows.return_value = [{"title": "fixture", "hwnd": 42}]
+    api.client_rect.return_value = (-100, 20, 120, 80)
+    api.visible.return_value = True
+    api.covered.return_value = False
+    api.stop_pressed.return_value = False
+    api.hit.return_value = 43
+    api.cursor.return_value = (-80, 40)
+    api.capture.return_value = Image.new("RGB", (120, 80))
+    api.mouse.return_value = True
+    api.post.return_value = True
+
+    def move(x, y):
+        api.cursor.return_value = (x, y)
+        return True
+
+    api.move.side_effect = move
+    monkeypatch.setattr(cap, "native", api, raising=False)
+    monkeypatch.setattr(cap, "sys", Mock(platform="win32"))
+    backends = []
+
+    def make(**kw):
+        backend = cap.Win32WindowBackend("fixture", click_hold_ms=1, **kw)
+        backends.append(backend)
+        return backend
+
+    yield api, make
+    for b in backends:
+        b.close()
+
+
+def request(server, path, body=None, ctype="application/json"):
+    c = http.client.HTTPConnection(*server.server_address, timeout=2)
+    try:
+        c.request("GET" if body is None else "POST", path,
+                  json.dumps(body) if body is not None else None,
+                  {"Content-Type": ctype})
+        response = c.getresponse()
+        data = response.read()
+        return response.status, json.loads(data) if data else None
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("mode", ["mouse", "message"])
+@pytest.mark.parametrize("capture", ["screen", "window", "region"])
+def test_two_guards_before_any_input(desktop, mode, capture):
+    api, make = desktop
+    region = (-80, 40, 30, 20) if capture == "region" else None
+    b = make(click_mode=mode, capture_mode=capture, region=region)
+    api.covered.return_value = True
+    assert b.click_checked(0, 0) == "target_covered"
+    api.covered.return_value = False
+    api.cursor.return_value = (-50, 40) if region else (20, 40)
+    assert b.click_checked(0, 0) == "cursor_outside"
+    assert not b.status()["click_allowed"]
+    assert b.capture_image() is not None
+    api.cursor.return_value = None
+    assert not b.click(0, 0)
+    api.move.assert_not_called()
+    api.mouse.assert_not_called()
+    api.post.assert_not_called()
+
+
+def test_region_translation_and_binding(desktop):
+    api, make = desktop
+    b = make(capture_mode="region", region=(-80, 40, 30, 20))
+    b.capture_image()
+    api.capture.assert_called_once_with(42, (-80, 40, 30, 20), False)
+    assert b.click(29, 19, button="right")
+    api.move.assert_called_once_with(-51, 59)
+    assert api.mouse.call_args_list == [call("right", True), call("right", False)]
+    assert b.click_checked(30, 19) == "invalid_click"
+    api.client_rect.return_value = (50, 10, 120, 80)
+    with pytest.raises(cap.TargetUnavailable, match="region_outside_target"):
+        b.capture_image()
+    assert not b.status()["target_available"]
+    api.move.assert_called_once()
+
+
+def test_message_targets_child_without_mouse_fallback(desktop):
+    api, make = desktop
+    b = make(click_mode="message")
+    assert b.click(6, 7)
+    api.message_target.assert_called_once_with(43, -94, 27, "left")
+    msg = api.message_target.return_value
+    assert api.post.call_args_list == [call(msg, True), call(msg, False)]
+    api.post.return_value = False
+    assert b.click_checked(6, 7) == "input_failed"
+    api.move.assert_not_called()
+    api.mouse.assert_not_called()
+
+
+def test_no_dispatch_if_occluded_mid_click_or_wrong_hit(desktop):
+    api, make = desktop
+    b = make()
+    api.covered.side_effect = [False, True]
+    assert b.click_checked(1, 1) == "target_covered"
+    api.covered.side_effect = None
+    api.hit.side_effect = [43, None]
+    assert not b.click(1, 1)
+    api.mouse.assert_not_called()
+
+
+def test_input_failures_and_sticky_stop(desktop):
+    api, make = desktop
+    b = make()
+    api.move.side_effect = None
+    api.move.return_value = False
+    assert b.click_checked(1, 1) == "move_failed"
+    api.move.return_value = True
+    assert b.click_checked(1, 1) == "cursor_moved"
+    api.mouse.assert_not_called()
+    api.mouse.side_effect = [False, True, False]
+    assert b.click_checked(20, 20) == "input_failed"
+    assert b.click_checked(20, 20) == "release_failed"
+    assert b.is_emergency_stop_pressed()
+
+
+def test_stop_without_request_and_stop_during_hold(desktop):
+    api, make = desktop
+    b = make()
+    api.stop_pressed.return_value = True
+    assert b._stop.wait(1)
+    api.stop_pressed.return_value = False
+    assert not b.click(1, 1)
+    api.move.assert_not_called()
+    new = make()
+    new.click_hold_ms = 500
+
+    def send(button, down):
+        if down:
+            api.stop_pressed.return_value = True
+        return True
+
+    api.mouse.side_effect = send
+    new.click(1, 1)
+    assert new._stop.is_set()
+    assert api.mouse.call_args_list == [call("left", True), call("left", False)]
+
+
+def test_target_lost_http_and_no_rebind(desktop):
+    api, make = desktop
+    with BridgeServer(make(), port=0) as s:
+        api.owner.return_value = (99, 100)
+        assert request(s, "/status")[1]["ok"] is False
+        assert request(s, "/health")[1]["ok"] is True
+        code, data = request(s, "/frame")
+        assert code == 503 and data["reason"] == "target_lost" and not data["ok"]
+        assert request(s, "/click", {"x": 0, "y": 0})[0] == 503
+        api.windows.assert_called_once()
+        api.move.assert_not_called()
+
+
+def test_http_guard_and_request_validation(desktop):
+    api, make = desktop
+    with BridgeServer(make(), port=0) as s:
+        api.cursor.return_value = (99, 99)
+        assert request(s, "/status")[1]["reason"] == "cursor_outside"
+        assert request(s, "/click", {"x": 0, "y": 0})[1]["reason"] == "cursor_outside"
+        for n in (-1, 2.5, True, "5", 120):
+            assert request(s, "/click", {"x": n, "y": 0})[0] == 400
+        assert request(s, "/click", {"label": "a"*5000})[0] == 413
+        assert request(s, "/click", {"x": 0, "y": 0}, "text/plain")[0] == 415
+        api.move.assert_not_called()
+
+
+def test_slow_capture_is_bounded_and_status_available(desktop):
+    api, make = desktop
+    release = threading.Event()
+    api.capture.side_effect = lambda *_: release.wait(2)
+    with BridgeServer(make(capture_mode="window"), port=0) as s:
+        s.frame_timeout = 0.05
+        try:
+            assert request(s, "/frame")[0] == 504
+            code, data = request(s, "/frame")
+            assert code == 503 and data["reason"] == "capture_busy"
+            assert request(s, "/status")[0] == 200
+            api.capture.assert_called_once()
+        finally:
+            release.set()
+
+
+def test_reject_covered_or_stale_desktop_frames(desktop):
+    api, make = desktop
+    b = make()
+    api.covered.return_value = True
+    assert b.capture_image() is None
+    api.capture.assert_not_called()
+    api.covered.side_effect = [False, True]
+    assert b.capture_image() is None
+    api.capture.assert_called_once()
+
+
+def test_disabled_and_invalid_targets(desktop):
+    api, make = desktop
+    assert make(click_mode="disabled").click_checked(0, 0) == "click_disabled"
+    api.move.assert_not_called()
+    with pytest.raises(ValueError):
+        make(capture_mode="region")
+    with pytest.raises(cap.TargetUnavailable):
+        make(capture_mode="region", region=(1, 1, 30, 40))
+    api.windows.return_value *= 2
+    with pytest.raises(RuntimeError):
+        make()
+
+
+def test_startup_defaults_and_auth(desktop, tmp_path):
+    api, make = desktop
+    args = build_parser().parse_args(["serve"])
+    assert (args.host, args.capture_mode, args.click_mode) == ("127.0.0.1", "screen", "mouse")
+    with pytest.raises(ValueError):
+        BridgeServer(make(), host="0.0.0.0", port=0)
+    with pytest.raises(SystemExit):
+        main(["serve", "--replay"])
+    assert main(["serve", "--replay", str(tmp_path)]) == 2
+    api.windows.assert_called_once()
+
+
+def test_protected_click_does_not_queue(desktop):
+    api, make = desktop
+    payload = {"x": 8, "y": 7}
+    backend = make()
+    with BridgeServer(backend, port=0) as s:
+        with backend._input_lock:
+            code, data = request(s, "/click", payload)
+            assert code == 200 and data["reason"] == "busy" and not data["ok"]
+        api.move.assert_not_called()
+        api.covered.return_value = True
+        assert request(s, "/click", payload)[1]["reason"] == "target_covered"
+        api.covered.return_value = False
+        assert request(s, "/status")[1]["click_allowed"]
+        api.move.assert_not_called()
+        assert request(s, "/click", payload)[1]["ok"]
+        api.move.assert_called_once_with(-92, 27)
+
+
+def test_auth_protects_all_routes(desktop):
+    api, make = desktop
+    with BridgeServer(make(), port=0, token="test_only") as s:
+        for route in ("/frame", "/status", "/windows", "/health", "/click"):
+            body = {"x": 0, "y": 0} if route == "/click" else None
+            assert request(s, route, body)[0] == 401
+        api.move.assert_not_called()
+        api.capture.assert_not_called()
+
+
+def test_replay_does_not_use_desktop(desktop, tmp_path):
+    from win_screen_bridge.cli import _ReplayImageBackend
+
+    api, _ = desktop
+    Image.new("RGB", (10, 20)).save(tmp_path / "test.png")
+    with BridgeServer(_ReplayImageBackend([tmp_path]), port=0) as s:
+        assert request(s, "/windows")[1]["windows"] == []
+        assert request(s, "/click", {"x": 1, "y": 2})[1]["ok"]
+    api.windows.assert_not_called()
+    api.mouse.assert_not_called()

@@ -1,0 +1,172 @@
+# win-screen-bridge
+
+[English](README.md) | **简体中文**
+
+通过 HTTP 读取 Windows 应用窗口的画面，并按图像坐标发送鼠标点击。服务运行在 Windows 交互式桌面上，调用程序可以运行在同一台电脑、WSL2 或其他受信任的主机上。
+
+**一个实例绑定一个窗口。** 服务负责定位窗口、截图、校验点击条件和发送输入。调用方负责识别画面、决定下一步操作，并通过新截图确认结果。接入不同应用时，只需要指定窗口和工作模式，业务逻辑保留在调用方。
+
+| 使用场景 | 推荐配置 | 调用方可以做什么 |
+|---|---|---|
+| 窗口监看、OCR | `screen` + `disabled` | 定时获取应用画面，识别文字或比对界面变化 |
+| 固定区域采集 | `region` + `disabled` | 只读取仪表盘中的数值区或预览区 |
+| 桌面应用界面测试 | `screen` + `mouse` | 根据截图定位按钮，点击后检查界面变化 |
+| 原生控件交互 | `window` + `message` | 尝试向目标控件发送消息，验证应用兼容性 |
+| 调用方离线调试 | `--replay` | 用已有图片复现识别流程，不操作真实桌面 |
+
+当前版本 0.2.0 支持按请求返回单帧图片以及左键、右键单击。连续观察画面时，由调用方按需请求下一帧。
+
+## 快速开始
+
+### 1. 安装并找到目标窗口
+
+在 Windows 上安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，打开要采集的应用，然后在项目根目录运行以下命令。
+
+```powershell
+uv sync
+uv run win-screen-bridge windows
+```
+
+项目支持 Python 3.11 及以上版本，`.python-version` 默认选择 3.14。`uv sync` 根据 `uv.lock` 同步本地 `.venv`，包括运行依赖 Pillow 和开发依赖 pytest。`uv run` 会使用项目环境，无需手动激活。
+
+`windows` 列出窗口句柄、客户区左上角的屏幕坐标、宽高及标题。客户区是窗口内显示应用内容的部分，通常不含标题栏和边框。选择一段能唯一匹配目标窗口的标题文字。匹配不到或匹配多个窗口时，服务会拒绝启动。
+
+### 2. 以只读模式启动
+
+以下示例假设打开了一个标题包含 `示例文档.txt` 的编辑器窗口。请替换为上一步查到的标题关键字。
+
+```powershell
+uv run win-screen-bridge serve --window "示例文档.txt" --click-mode disabled
+```
+
+默认监听 `http://127.0.0.1:18765`。保持服务运行，让目标窗口完整可见。另开一个 PowerShell 窗口检查状态并保存第一张截图。下例使用未启用令牌的本机服务。
+
+```powershell
+$base = "http://127.0.0.1:18765"
+Invoke-RestMethod "$base/status"
+curl.exe -f "$base/frame" -o frame.png -w "HTTP %{http_code}"
+```
+
+返回 `200` 时打开 `frame.png` 核对画面。返回 `204` 时没有新图，请检查窗口是否被遮挡。只读模式下 `click_allowed` 为 `false`，`reason` 为 `click_disabled`，仍可正常截图。
+
+### 3. 按需启用点击
+
+在服务窗口按 Ctrl+C 退出，再选择点击方式启动。省略模式参数时，默认组合为 `screen` 和 `mouse`，会使用系统光标。
+
+```powershell
+uv run win-screen-bridge serve --window "示例文档.txt" --click-mode mouse
+```
+
+将鼠标放在目标客户区内，确认窗口没有被遮挡。调用方先查询 `/status`，再获取 `/frame`，按图片内的坐标请求 `/click`，最后重新取图确认结果。目标关闭后服务不会自动绑定另一个同名窗口，需重启服务重新选择目标。
+
+完整参数见 `uv run win-screen-bridge serve --help`。
+
+## 如何暂停点击
+
+两条保护同时适用于 `mouse` 和 `message`，没有单独的开关。
+
+1. **目标窗口被遮挡时禁止点击。** 其他可见顶层窗口即使只盖住一角，也会阻止操作。固定区域模式检查启动时绑定的整个窗口，包括选区外的部分。
+2. **系统光标在目标区域外时禁止点击。** `screen` 和 `window` 以客户区为准，`region` 以固定矩形为准。光标在区域外时仍可取图。服务不会主动把区域外的鼠标拉回去。
+
+移开遮挡并把鼠标放回区域后，下一次新请求即可执行。拒绝的点击不会排队或补发。**在目标区域内手动操作时也可能收到自动点击。** 服务不检测键盘空闲时间，不恢复光标或焦点。使用 `mouse` 时，点击会移动系统光标，并可能激活窗口。
+
+**紧急停止**。按住 ESC 或 F12，直到 `/status` 显示 `emergency_stopped: true`。服务独立轮询按键，松键后仍拒绝点击。已按下的按钮会尝试释放。按 Ctrl+C 退出，重启服务才会解除急停。
+
+遮挡判断使用顶层窗口的可见边框矩形，透明或异形浮层也可能触发保护。移动光标前和按下前会分别检查。Windows 窗口变化与输入发送无法原子执行，请勿依赖这些检查保护敏感桌面操作。
+
+## 选择截图和点击方式
+
+| 参数 | 行为 |
+|---|---|
+| `--capture-mode screen` | 从屏幕读取目标客户区，跟随窗口移动。被遮挡时不返回画面。 |
+| `--capture-mode window` | 用 PrintWindow 请求窗口绘制客户区。被遮挡时仍可尝试取图，部分应用可能返回黑屏。 |
+| `--capture-mode region --region X Y W H` | 从屏幕读取固定矩形，使用物理像素，可有负坐标。窗口移动时矩形不跟随。 |
+| `--click-mode mouse` | 用系统光标和 SendInput 点击，默认按住 35 毫秒。 |
+| `--click-mode message` | 向命中的窗口或子控件投递按下和释放消息，不移动光标。应用可能忽略消息或改变焦点。失败时不切换为系统点击。 |
+| `--click-mode disabled` | 仅提供截图和查询。 |
+
+### 固定区域与图片坐标
+
+例如，监看应用中一块 400 × 600 像素的预览区。先从 `windows` 找到目标客户区。下例要求屏幕上的 (1100, 160) 至 (1499, 759) 全部落在该客户区内。
+
+```powershell
+uv run win-screen-bridge serve --window "仪表盘" --capture-mode region --region 1100 160 400 600 --click-mode disabled
+```
+
+区域必须在启动时和使用时都完整位于绑定窗口客户区内。窗口移开后，即使有其他应用占据原位置，也不再截取或操作该区域。
+
+**启动参数 `--region` 使用屏幕坐标，接口 `/click` 使用原始截图内的坐标。** 上例中图片的 (0, 0) 对应屏幕 (1100, 160)。若启用点击，要操作屏幕 (1142, 230)，应提交 `{"x": 42, "y": 70}`。如果识别前缩放了图片，提交前需将坐标换算回原图尺寸。
+
+## 访问控制
+
+仅本机访问时建议保留回环地址。WSL2 镜像网络可先尝试该地址。非回环地址必须设置 Bearer 令牌，可用环境变量 `WIN_SCREEN_BRIDGE_TOKEN` 或 `--token`。本机也可启用同样的鉴权。启用后所有接口都需要 `Authorization: Bearer <令牌>`。
+
+```powershell
+# 先将安全生成的随机令牌写入当前进程的 WIN_SCREEN_BRIDGE_TOKEN 环境变量
+uv run win-screen-bridge serve --window "目标标题" --host 0.0.0.0 --port 18765
+```
+
+`0.0.0.0` 监听全部 IPv4 网卡。优先绑定所需的具体地址，并在防火墙中限制来源。服务使用明文 HTTP，令牌、窗口标题和画面均未加密。跨不受信任的网络请使用加密隧道，勿直接暴露到公网。
+
+## HTTP 接口
+
+| 路由 | 返回内容 |
+|---|---|
+| `GET /health` | 服务是否在线、版本、绑定目标和急停状态。目标关闭时服务仍可在线。 |
+| `GET /status` | 连接真实窗口时另含 `target_available`、`area`、`capture_mode`、`click_mode`、`click_allowed` 和 `reason`。目标不可用时 `ok` 为 false。 |
+| `GET /windows` | 当前可见窗口标题、句柄和客户区坐标及尺寸。该列表不限于绑定目标。 |
+| `GET /frame?format=png` | 返回 PNG，或用 `format=jpeg&quality=85`。响应头含 `X-Frame-Width`、`X-Frame-Height` 和 `X-Emergency-Stop`。无可用画面返回 204 和急停头。 |
+| `POST /click` | 发送一次点击。请求体必须为 `application/json`，最多 4096 字节。 |
+
+### 处理点击结果
+
+向 `POST /click` 提交以下 JSON。示例坐标仅用于说明格式，实际值由调用方根据当前截图确定。
+
+```json
+{"x": 42, "y": 70, "button": "left", "label": "confirm"}
+```
+
+`x`、`y` 必须是图内非负整数。可省略 `button`（默认 `left`，也支持 `right`）和 `label`。状态查询只代表查询瞬间，点击时会重新检查。
+
+**HTTP 200 也可能表示点击被拒绝。** 调用方应优先检查 `emergency_stopped`，再检查 `ok`。例如，光标移出目标区域时会收到以下响应。
+
+```json
+{"ok": false, "emergency_stopped": false, "reason": "cursor_outside"}
+```
+
+| HTTP 状态或原因 | 调用方处理 |
+|---|---|
+| 200 且 `ok: true` 的点击响应 | 输入已发送。通过下一帧确认应用是否响应。 |
+| 200 且 `emergency_stopped: true` | 停止发起点击，等待本地重启。 |
+| `cursor_outside`、`target_covered`、`busy`、`target_changed`、`cursor_moved` | 放弃旧操作，条件恢复后重新取帧、决策。 |
+| `click_disabled`、`move_failed`、`input_failed`、`release_failed` | 检查模式或输入权限。释放失败会锁定急停，请人工确认鼠标状态。 |
+| 400 / 413 / 415 | 检查坐标、请求体大小和 Content-Type。 |
+| 401 | 检查令牌。 |
+| 503 | 目标丢失、隐藏、区域超出目标或抓帧繁忙。查看 `reason` 并查询状态。 |
+| 504 | 单次取图等待超过 3 秒。旧取图未退出时不再启动新取图，持续卡住可重启服务。 |
+
+## 使用离线图片测试
+
+在 `.\frames` 中放入按文件名排序的测试图片，然后启动独立的回放服务。也可以在 `--replay` 后按顺序列出多个文件。
+
+```powershell
+uv run win-screen-bridge serve --replay .\frames
+```
+
+每次请求 `/frame` 读取下一张图片，读完后返回 204。回放中 `/click` 只返回模拟结果，`/windows` 返回空列表。省略图片路径会报错。
+
+## 运行项目测试
+
+```powershell
+uv run pytest -q
+```
+
+测试中的输入调用使用模拟接口。如需验证实际 Windows 取图，可在运行测试前设置 `$env:BRIDGE_TEST_WINDOWS = "1"`，测试会短暂显示两个小色块，不发送真实点击。
+
+## 后续建议
+
+当前只支持单服务绑定单窗口。未来有多窗口需求时，可由一个服务维护已授权目标列表，按目标标识选择窗口，并集中管理系统鼠标互斥和急停。当前不建议同时启动多个可操作系统鼠标的实例。
+
+## 许可证
+
+[MIT 许可证](LICENSE)
