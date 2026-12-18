@@ -8,10 +8,20 @@ version = "0.2.0"
 description = "Lightweight Windows window capture & input HTTP bridge for Linux/WSL2 automation"
 readme = "README.md"
 license = "MIT"
+authors = [{ name = "Leo Kyler Lee" }]
+keywords = ["windows", "screen-capture", "automation", "wsl2"]
+classifiers = [
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+]
 requires-python = ">=3.11"
 dependencies = [
     "pillow>=10.0",
 ]
+
+[project.urls]
+Repository = "https://github.com/leokyler/win-screen-bridge"
+Issues = "https://github.com/leokyler/win-screen-bridge/issues"
 
 [dependency-groups]
 dev = [

@@ -1,6 +1,6 @@
 # win-screen-bridge
 
-**English** | [简体中文](README.zh-CN.md)
+**English** | [简体中文](https://github.com/leokyler/win-screen-bridge/blob/main/README.zh-CN.md)
 
 Capture a Windows application window over HTTP and send mouse clicks using image coordinates. The service runs on an interactive Windows desktop. The client can run on the same computer, in WSL2, or on another trusted host.
 
@@ -167,6 +167,10 @@ Tests mock input calls. To verify live Windows capture, set `$env:BRIDGE_TEST_WI
 
 Each service currently binds to one window. A future multi-window service could maintain a list of authorized targets, select windows by ID, serialize access to the system mouse, and manage emergency stops centrally. For now, avoid running multiple instances that can control the system mouse at the same time.
 
+## Publishing a release
+
+Pushes to main, pull requests and manual runs test on Windows and build the distributions without publishing. To publish, first verify the [PyPI trusted publisher](https://pypi.org/manage/account/publishing/) for `leokyler/win-screen-bridge`, workflow `publish.yml`, environment `pypi`. Publish a stable GitHub Release from the tested commit with a tag matching the package version (for example, `v0.2.0`). Pushing a tag alone does not upload a package.
+
 ## License
 
-[MIT License](LICENSE)
+[MIT License](https://github.com/leokyler/win-screen-bridge/blob/main/LICENSE)

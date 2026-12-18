@@ -167,6 +167,10 @@ uv run pytest -q
 
 当前只支持单服务绑定单窗口。未来有多窗口需求时，可由一个服务维护已授权目标列表，按目标标识选择窗口，并集中管理系统鼠标互斥和急停。当前不建议同时启动多个可操作系统鼠标的实例。
 
+## 发布版本
+
+推送到 main、提交拉取请求或手动运行工作流时，只在 Windows 上测试并构建发行包。首次发布前，在 [PyPI 发布者设置](https://pypi.org/manage/account/publishing/) 中确认仓库为 `leokyler/win-screen-bridge`、工作流为 `publish.yml`、环境为 `pypi`。选择通过测试的提交，创建并发布正式 GitHub Release，标签须与包版本一致，例如 `v0.2.0`。仅推送标签或发布预发行版不会上传到 PyPI。
+
 ## 许可证
 
 [MIT 许可证](LICENSE)
