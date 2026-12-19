@@ -212,6 +212,26 @@ Send JSON like the following to `POST /click`. Choose coordinates from the curre
 
 Both `x` and `y` must be nonnegative integers within the image. The optional `button` defaults to `left` and also accepts `right`. The `label` field is optional. Status reflects only the instant of the query. The service checks conditions again when processing a click.
 
+For a live window, `GET /status` includes the current read-only `mouse_config`. It is null in message and disabled modes. Example with default settings (other fields omitted)
+
+~~~json
+{"mouse_config":{"trajectory":"quadratic_bezier","easing":"ease_in_out","move_ms":300,"move_jitter":0.12,"click_radius":2,"click_delay_ms":55,"click_delay_jitter":0.2,"click_hold_ms":35}}
+~~~
+
+The jitter values are fractions. Travel time varies by ±12% before applying the cap. The pause varies by ±20% (44–66 ms by default). On success, live `POST /click` responses include the requested and dispatched points in original frame pixels.
+
+~~~json
+{
+  "ok": true,
+  "emergency_stopped": false,
+  "requested": {"x": 42, "y": 70},
+  "actual": {"x": 43, "y": 69},
+  "timing_ms": {"move": 121.3, "delay": 53.1, "hold": 35.4, "total": 211.7}
+}
+~~~
+
+Times are measured in milliseconds. `total` includes safety checks and input calls through button release, excluding HTTP transport. In message mode, `move` and `delay` are zero and `actual` identifies the point sent to the application. Check a fresh frame to confirm the application responded. Rejected clicks and replay omit these measurements.
+
 **HTTP 200 can still mean a click was rejected.** Check `emergency_stopped` first, then `ok`. For example, moving the cursor outside the target area produces this response.
 
 ```json

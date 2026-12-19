@@ -212,6 +212,26 @@ uv run win-screen-bridge serve --window "目标标题" --host 0.0.0.0 --port 187
 
 `x`、`y` 必须是图内非负整数。可省略 `button`（默认 `left`，也支持 `right`）和 `label`。状态查询只代表查询瞬间，点击时会重新检查。
 
+连接真实窗口时，`GET /status` 返回当前生效的只读配置 `mouse_config`。在消息模式和禁用点击模式下，该字段为 null。以下示例使用默认配置，省略了其他字段。
+
+~~~json
+{"mouse_config":{"trajectory":"quadratic_bezier","easing":"ease_in_out","move_ms":300,"move_jitter":0.12,"click_radius":2,"click_delay_ms":55,"click_delay_jitter":0.2,"click_hold_ms":35}}
+~~~
+
+随机浮动以小数表示。移动时长先上下浮动 12%，再应用时长上限。按下前的停顿上下浮动 20%，默认为 44～66 毫秒。连接真实窗口时，`POST /click` 成功后返回请求坐标和实际发送的坐标，两者都以原始截图左上角为原点，单位为像素。
+
+~~~json
+{
+  "ok": true,
+  "emergency_stopped": false,
+  "requested": {"x": 42, "y": 70},
+  "actual": {"x": 43, "y": 69},
+  "timing_ms": {"move": 121.3, "delay": 53.1, "hold": 35.4, "total": 211.7}
+}
+~~~
+
+各项均为实测毫秒数。`move`、`delay`、`hold` 分别表示移动、按下前停顿和按住的时间。`total` 还包括安全检查和输入调用，计时截至按钮释放，不含 HTTP 传输。消息模式下 `move` 和 `delay` 为 0，`actual` 表示发送给应用的坐标。应用是否响应仍需重新截图确认。点击被拒绝或处于回放模式时，不返回上述执行数据。
+
 **HTTP 200 也可能表示点击被拒绝。** 调用方应优先检查 `emergency_stopped`，再检查 `ok`。例如，光标移出目标区域时会收到以下响应。
 
 ```json

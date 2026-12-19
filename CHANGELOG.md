@@ -1,5 +1,10 @@
 # Release notes / 版本说明
 
+## 0.2.3 (2026-12-20)
+
+- Live `GET /status` reports `mouse_config`. Successful live `POST /click` responses include `requested`, `actual` and `timing_ms`.
+- 连接真实窗口时，`GET /status` 返回鼠标配置，`POST /click` 成功后返回请求坐标、实际发送坐标和各阶段耗时。
+
 ## 0.2.2 (2026-12-19)
 
 - Mouse clicks now use eased movement, a short pause and a default 1–2 pixel offset. Use `--move-ms 0 --click-delay-ms 0 --click-radius 0` for immediate, exact clicks.

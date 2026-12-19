@@ -19,6 +19,9 @@ from .display import DEFAULT_TTL, indicator_layer
 if sys.platform == "win32":
     from . import _win32 as native
 
+MOVE_JITTER = 0.12
+DELAY_JITTER = 0.20
+
 
 class CaptureBackend(Protocol):
     def capture_image(self) -> Image.Image | None: ...
@@ -192,7 +195,14 @@ class Win32WindowBackend:
             reason, available = str(exc), False
         if self.is_emergency_stop_pressed():
             reason = "emergency_stopped"
+        mouse_config = None
+        if self.click_mode == "mouse":
+            mouse_config = dict(trajectory="quadratic_bezier", easing="ease_in_out",
+                                move_ms=self.move_ms, move_jitter=MOVE_JITTER,
+                                click_radius=self.click_radius, click_delay_ms=self.click_delay_ms,
+                                click_delay_jitter=DELAY_JITTER, click_hold_ms=self.click_hold_ms)
         return dict(target_available=available, area=area._asdict() if area else None,
+                    mouse_config=mouse_config,
                     capture_mode=self.capture_mode,
                     capture_indicator=self.capture_indicator,
                     indicator_state=self._overlay.indicator_state if self._overlay else "off",
@@ -247,7 +257,7 @@ class Win32WindowBackend:
     def _move_cursor(self, area: Area, start: tuple[int, int], end: tuple[int, int]) -> str | None:
         # Use elapsed time so slow Win32 checks don't accumulate frame delays.
         distance = math.dist(start, end)
-        travel = (85 + distance * 0.32) * random.uniform(0.88, 1.12)
+        travel = (85 + distance * 0.32) * random.uniform(1 - MOVE_JITTER, 1 + MOVE_JITTER)
         duration = min(self.move_ms, travel) / 1000
         # A quadratic Bezier stays inside the rectangle if its control point does.
         bend = random.uniform(-1, 1) * min(0.09, 48 / distance) if distance > 60 else 0
@@ -279,8 +289,6 @@ class Win32WindowBackend:
             if not native.move(x, y):
                 return "move_failed"
             previous = (x, y)
-        if self._stop.wait(self.click_delay_ms * random.uniform(0.8, 1.2) / 1000):
-            return "emergency_stopped"
         return None
 
     def click(self, x: int, y: int, label: str = "", button: str = "left") -> bool:
@@ -288,9 +296,16 @@ class Win32WindowBackend:
 
     def click_checked(self, x: int, y: int, label: str = "", button: str = "left") -> str | None:
         """Return a rejection reason or None if both input events were sent."""
+        result = self.click_detailed(x, y, label, button)
+        return result if isinstance(result, str) else None
+
+    def click_detailed(self, x: int, y: int, label: str = "", button: str = "left") -> dict[str, object] | str:
+        """Return per-request measurements on success, or a rejection reason."""
         if not self._input_lock.acquire(blocking=False):
             return "busy"
         try:
+            began = time.monotonic()
+            move = delay = 0.0
             if self.is_emergency_stop_pressed():
                 return "emergency_stopped"
             if self.click_mode == "disabled":
@@ -312,8 +327,15 @@ class Win32WindowBackend:
                 if start is None:
                     return "cursor_outside"
                 px, py = self._click_point(area, px, py, child)
+                moving = time.monotonic()
                 if reason := self._move_cursor(area, start, (px, py)):
                     return reason
+                arrived = time.monotonic()
+                move = arrived - moving
+                pause = self.click_delay_ms * random.uniform(1 - DELAY_JITTER, 1 + DELAY_JITTER)
+                if self._stop.wait(pause / 1000):
+                    return "emergency_stopped"
+                delay = time.monotonic() - arrived
                 emit = partial(native.mouse, button)
             else:
                 target = native.message_target(child, px, py, button)
@@ -335,13 +357,20 @@ class Win32WindowBackend:
             if not emit(True):
                 return "input_failed"
             try:
+                pressed = time.monotonic()
                 self._stop.wait(self.click_hold_ms / 1000)
+                hold = time.monotonic() - pressed
             finally:
                 released = emit(False)
             if not released:
                 self._stop.set()
                 return "release_failed"
-            return None
+            timings = dict(move=move, delay=delay, hold=hold, total=time.monotonic() - began)
+            return {
+                "requested": {"x": x, "y": y},
+                "actual": {"x": px - area.x, "y": py - area.y},
+                "timing_ms": {k: round(v * 1000, 3) for k, v in timings.items()},
+            }
         finally:
             self._input_lock.release()
 

@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlparse
 from .display import BODY_LIMITS, decode_layer
 from .win32_capture import CaptureBackend, TargetUnavailable, list_visible_windows
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 
 class _RequestError(Exception):
@@ -347,7 +347,8 @@ class BridgeServer:
                     self._send_json(400, {"error": "invalid_click"})
                     return
                 try:
-                    reason = parent._click(x, y, label, button.lower())
+                    result = parent._click(x, y, label, button.lower())
+                    reason = result if isinstance(result, str) else None
                     stopped = bool(parent.backend.is_emergency_stop_pressed())
                 except TargetUnavailable as exc:
                     self._send_json(503, {"ok": False, "reason": str(exc)})
@@ -356,6 +357,8 @@ class BridgeServer:
                     self._send_json(500, {"ok": False, "reason": "click_failed"})
                     return
                 payload: dict[str, Any] = {"ok": reason is None, "emergency_stopped": stopped}
+                if isinstance(result, dict):
+                    payload.update(result)
                 if reason and reason != "emergency_stopped":
                     payload["reason"] = reason
                 self._send_json(400 if reason == "invalid_click" else 200, payload)
@@ -386,12 +389,14 @@ class BridgeServer:
             raise image
         return image
 
-    def _click(self, x: int, y: int, label: str, button: str) -> str | None:
+    def _click(self, x: int, y: int, label: str, button: str) -> dict[str, object] | str | None:
         if not self._click_lock.acquire(blocking=False):
             return "busy"
         try:
             if self._closing.is_set() or self.backend.is_emergency_stop_pressed():
                 return "emergency_stopped"
+            if detailed := getattr(self.backend, "click_detailed", None):
+                return detailed(x, y, label, button)
             if checked := getattr(self.backend, "click_checked", None):
                 return checked(x, y, label, button)
             if not self.backend.click(x, y, label=label, button=button):

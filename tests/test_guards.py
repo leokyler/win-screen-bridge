@@ -132,12 +132,53 @@ def test_curved_move_and_pause_before_press(desktop, monkeypatch):
 
     monkeypatch.setattr(b._stop, "wait", advance)
     api.mouse.side_effect = lambda button, down: not down or waits[-1] == pytest.approx(0.066)
-    assert b.click(119, 20)
+    result = b.click_detailed(119, 20)
+    timing = result["timing_ms"]
+    assert timing["delay"] == 66 and timing["hold"] == 1
+    assert timing["move"] == pytest.approx(sum(waits[:-2]) * 1000, abs=0.001)
+    assert timing["total"] == pytest.approx(sum(waits) * 1000, abs=0.001)
     points = [c.args for c in api.move.call_args_list]
     assert len(points) > 5 and points[-1] == (19, 40)
     assert any(y > 40 for x, y in points)
     assert all(-80 <= x <= 19 and 20 <= y < 100 for x, y in points)
     assert [x for x, y in points] == sorted(x for x, y in points)
+
+
+def test_mouse_api_reports_live_config_and_frame_coordinates(desktop, monkeypatch):
+    api, make = desktop
+    b = make(capture_mode="region", region=(-80, 40, 30, 20), click_radius=4,
+             click_delay_ms=12, move_ms=30, capture_indicator="off")
+    monkeypatch.setattr(cap.random, "randint", Mock(side_effect=[3, -2]))
+    with BridgeServer(b, port=0) as s:
+        assert request(s, "/status")[1]["mouse_config"] == {
+            "trajectory": "quadratic_bezier", "easing": "ease_in_out",
+            "move_ms": 30, "move_jitter": 0.12, "click_radius": 4,
+            "click_delay_ms": 12, "click_delay_jitter": 0.2, "click_hold_ms": 1,
+        }
+        point = {"x": 10, "y": 8}
+        code, data = request(s, "/click", point)
+        assert code == 200 and data["ok"]
+        assert data["requested"] == point and data["actual"] == {"x": 13, "y": 6}
+        api.move.assert_called_with(-67, 46)
+        timing = data["timing_ms"]
+        assert timing["move"] > 0 and timing["delay"] > 0 and timing["hold"] > 0
+        assert timing["total"] + 0.002 >= sum(timing[k] for k in ("move", "delay", "hold"))
+        api.covered.return_value = True
+        rejected = request(s, "/click", point)[1]
+        assert rejected["reason"] == "target_covered"
+        assert "actual" not in rejected and "timing_ms" not in rejected
+
+
+def test_message_api_reports_dispatch_without_mouse_motion(desktop):
+    api, make = desktop
+    with BridgeServer(make(click_mode="message"), port=0) as s:
+        assert request(s, "/status")[1]["mouse_config"] is None
+        point = {"x": 5, "y": 9}
+        data = request(s, "/click", point)[1]
+        assert data["actual"] == data["requested"] == point
+        assert data["timing_ms"]["move"] == data["timing_ms"]["delay"] == 0
+        assert data["timing_ms"]["hold"] > 0
+        api.move.assert_not_called()
 
 
 @pytest.mark.parametrize("reason", ["cursor_moved", "emergency_stopped", "target_changed"])
