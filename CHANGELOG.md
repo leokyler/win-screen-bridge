@@ -1,6 +1,6 @@
 # Release notes / 版本说明
 
-## Unreleased / 未发布
+## 0.2.1 (2026-12-19)
 
 **Startup change.** Live `serve` sessions now show a topmost, click-through capture outline by default, even with `--display-mode disabled`. The outline requires Windows 10 version 2004 (build 19041) or later and a successful `SetWindowDisplayAffinity` call. If either requirement fails, startup fails. Use `--capture-indicator off --display-mode disabled` to run without display windows. Third-party recorders and remote desktop tools may include the outline if they ignore capture exclusion.
 
