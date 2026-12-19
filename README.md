@@ -106,7 +106,7 @@ A two-pixel outline with heavier corners marks the client area or fixed region. 
 
 `capture_indicator` reports the configured setting. `display_visible` tracks only the caller's layer. The outline indicates recent capture activity, not whether a client saved a recording. In `window` mode PrintWindow can still capture a covered target.
 
-The indicator requires Windows 10 version 2004 or later and support for capture exclusion. If initialization fails, the service reports an error. To run without display windows, use `--capture-indicator off --display-mode disabled`. Replay never opens an indicator.
+The indicator requires Windows 10 version 2004 (build 19041) or later and support for capture exclusion. If initialization fails, the service refuses to start. To run without display windows, use `--capture-indicator off --display-mode disabled`. Replay never opens an indicator. Third-party recording and remote desktop software may show the outline if it ignores capture exclusion.
 
 ### Fixed regions and image coordinates
 
@@ -196,6 +196,8 @@ Binding to `0.0.0.0` listens on all IPv4 interfaces. Prefer a specific interface
 | `DELETE /display` | Clear the layer, even if already empty. Send no body. |
 
 For a live target, `GET /status` includes `display_mode`, `preview_base` (null outside preview) and `display_visible` (whether a caller's layer is displayed, independent of the base). Display requests return `200` with `{"ok":true}` on success. Check `reason` on failure. Invalid data or mismatched PNG dimensions return 400, disabled display 409, excess bytes 413 and unsupported media 415. A busy display, emergency stop, unavailable target or blocked screen capture returns 503. Fetch a fresh frame before retrying a stale hint.
+
+Up to two PNG bodies can upload at once. Uploads leave the display lock free for JSON hints and clears. A full upload pool or busy renderer returns `503 display_busy`. If another update or clear succeeds during upload, the stale request returns `409 display_superseded`. Discard that request.
 
 ### Handling click results
 

@@ -1,0 +1,12 @@
+# Release notes / 版本说明
+
+## Unreleased / 未发布
+
+**Startup change.** Live `serve` sessions now show a topmost, click-through capture outline by default, even with `--display-mode disabled`. The outline requires Windows 10 version 2004 (build 19041) or later and a successful `SetWindowDisplayAffinity` call. If either requirement fails, startup fails. Use `--capture-indicator off --display-mode disabled` to run without display windows. Third-party recorders and remote desktop tools may include the outline if they ignore capture exclusion.
+
+**启动行为变更。** 连接真实窗口时，`serve` 默认显示置顶、鼠标可穿透的捕获框，即使使用 `--display-mode disabled` 也会显示。系统低于 Windows 10 版本 2004（内部版本 19041）或 `SetWindowDisplayAffinity` 调用失败时，服务会拒绝启动。可使用 `--capture-indicator off --display-mode disabled` 在不创建显示窗口的情况下启动。不支持截图排除的录屏或远程桌面软件可能会录入捕获框。
+
+- `overlay` and `preview` accept JSON hints and PNG layers. Expiry now updates `display_visible` after repaint or hide.
+- 透明叠层和独立预览均支持 JSON 提示与 PNG 图层。图层到期时，服务在重绘或隐藏后才更新 `display_visible`。
+- Slow uploads no longer hold the display lock. A successful update or clear supersedes any older unfinished uploads.
+- 慢速上传期间不再占用显示锁。成功更新或清除图层后，之前尚未完成的上传将失效。

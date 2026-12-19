@@ -106,7 +106,7 @@ uv run win-screen-bridge serve --window "示例文档.txt" --click-mode mouse
 
 `capture_indicator` 返回配置值，`display_visible` 仅表示调用方的图层是否显示。捕获框能提示近期取帧活动，无法判断调用方是否保存了录像。`window` 模式下，即使窗口被遮挡，PrintWindow 仍有可能取到画面。
 
-捕获框要求 Windows 10 版本 2004 或更新系统，并且能够将边框排除在截图之外。初始化失败会报错。如需完全不创建显示窗口，请使用 `--capture-indicator off --display-mode disabled`。回放模式始终不显示捕获框。
+捕获框要求 Windows 10 版本 2004（内部版本 19041）或更新系统，并且能够将边框排除在截图之外。初始化失败会拒绝启动。如需完全不创建显示窗口，请使用 `--capture-indicator off --display-mode disabled`。回放模式始终不显示捕获框。不支持截图排除的录屏或远程桌面软件可能会录入捕获框。
 
 ### 固定区域与图片坐标
 
@@ -196,6 +196,8 @@ uv run win-screen-bridge serve --window "目标标题" --host 0.0.0.0 --port 187
 | `DELETE /display` | 清除提示，不带请求体。已经清空时重复调用也会成功。 |
 
 连接真实窗口时，`GET /status` 包含显示模式 `display_mode`、预览底图 `preview_base`（非预览模式为 null）和 `display_visible`（是否正在显示调用方的图层，仅显示底图时为 false）。显示请求成功返回 `200` 和 `{"ok":true}`。失败时检查 `reason`。数据无效或 PNG 尺寸不符返回 400，未开启显示返回 409，请求体过大返回 413，类型不支持返回 415。显示繁忙、急停、目标不可用或遮挡导致无法取屏时返回 503。提示可能已失效时，先重新取帧再决定是否提交。
+
+最多同时接收两份 PNG 请求体。上传期间，JSON 提示和清除请求仍可获取显示锁。PNG 上传名额已满或绘制繁忙时返回 `503 display_busy`。如果上传期间另一个请求成功更新或清除了图层，旧请求会收到 `409 display_superseded`，请丢弃该请求。
 
 ### 处理点击结果
 

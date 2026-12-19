@@ -80,6 +80,8 @@ class BridgeServer:
         self.quiet = quiet
         self._click_lock = threading.Lock()
         self._display_lock = threading.Lock()
+        self._png_uploads = threading.BoundedSemaphore(2)
+        self._display_revision = 0
         self._frame_lock = threading.Lock()
         self._closing = threading.Event()
         self.frame_timeout = 3.0
@@ -260,22 +262,39 @@ class BridgeServer:
                     return
                 self._display("", True)
 
+            def _read_layer(self, content_type: str, was_closing: bool) -> bytes:
+                if content_type not in BODY_LIMITS:
+                    raise _RequestError(415, "expected_json_or_png")
+                if content_type != "image/png":
+                    return self._read_body(BODY_LIMITS[content_type], was_closing)
+                # Bound large uploads separately so slow senders don't block JSON or DELETE.
+                if not parent._png_uploads.acquire(blocking=False):
+                    raise _RequestError(503, "display_busy")
+                try:
+                    return self._read_body(BODY_LIMITS[content_type], was_closing)
+                finally:
+                    parent._png_uploads.release()
+
             def _update_display(self, query: str, was_closing: bool) -> None:
                 backend = parent.backend
                 if getattr(backend, "display_mode", "disabled") == "disabled":
                     raise _RequestError(409, "display_disabled")
+                revision = parent._display_revision
+                if self.command == "POST":
+                    content_type = self.headers.get_content_type()
+                    raw = self._read_layer(content_type, was_closing)
                 if not parent._display_lock.acquire(blocking=False):
                     raise _RequestError(503, "display_busy")
                 try:
                     if self.command == "DELETE":
                         backend.display(None)
-                        return
-                    content_type = self.headers.get_content_type()
-                    if content_type not in BODY_LIMITS:
-                        raise _RequestError(415, "expected_json_or_png")
-                    raw = self._read_body(BODY_LIMITS[content_type], was_closing)
-                    layer, ttl = decode_layer(raw, content_type, query, backend.display_size())
-                    backend.display(layer, ttl)
+                    else:
+                        # A slow upload must not undo a successful replacement or clear.
+                        if revision != parent._display_revision:
+                            raise _RequestError(409, "display_superseded")
+                        layer, ttl = decode_layer(raw, content_type, query, backend.display_size())
+                        backend.display(layer, ttl)
+                    parent._display_revision += 1
                 finally:
                     # A response may trigger a new request while we drain an invalid upload.
                     parent._display_lock.release()

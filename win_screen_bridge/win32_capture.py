@@ -420,7 +420,6 @@ class _Overlay(_Display):
         self.indicator_state = state
 
     def _drop_layer(self):
-        self.visible.clear()
         self._area = None
         self._layer = None
 
@@ -432,6 +431,7 @@ class _Overlay(_Display):
         if self._painted:
             native.hide_overlay(self.hwnd)
             self._painted = None
+        self.visible.clear()
         if self.indicator_state != "off":
             self.indicator_state = "hidden"
 
@@ -456,6 +456,9 @@ class _Overlay(_Display):
                 self._hide()
                 return
             self._paint(area, state, changed=changed)
+            # Publish expiry only after the caller's pixels have been replaced.
+            if changed:
+                self.visible.clear()
         except (TargetUnavailable, OSError):
             self._hide()
 
@@ -522,6 +525,8 @@ class _Preview(_Display):
         self._window.paint(canvas, "Waiting for /display" if canvas is None else "")
         if self._layer:
             self.visible.set()
+        else:
+            self.visible.clear()
 
     def _show(self, area, layer):
         self._layer = layer
@@ -530,7 +535,6 @@ class _Preview(_Display):
             self._window.show()
 
     def _clear(self):
-        self.visible.clear()
         self._area = None
         self._layer = None
         self._render(self._frame())

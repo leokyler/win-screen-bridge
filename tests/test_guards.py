@@ -396,6 +396,34 @@ def test_indicator_shares_overlay_and_restores_only_border(desktop):
         api.create_overlay.assert_called_once()
 
 
+@pytest.mark.parametrize("mode,indicator", [("overlay", "on"), ("overlay", "off"), ("preview", "off")])
+def test_expiry_publishes_hidden_only_after_paint(desktop, mode, indicator):
+    api, make = desktop
+    b = make(display_mode=mode, capture_indicator=indicator,
+             preview_base="blank" if mode == "preview" else None)
+    entered, release = threading.Event(), threading.Event()
+
+    def block(*args):
+        entered.set()
+        release.wait(3)
+
+    with BridgeServer(b, port=0) as server:
+        b.display(Image.new("RGBA", (120, 80), "red"), 5000)
+        if mode == "preview":
+            api.PreviewWindow.return_value.paint.side_effect = block
+        elif indicator == "on":
+            api.paint_overlay.side_effect = block
+        else:
+            api.hide_overlay.side_effect = block
+        try:
+            b._display._deadline = 0
+            assert entered.wait(1)
+            assert request(server, "/status")[1]["display_visible"]
+        finally:
+            release.set()
+        wait_for(lambda: not b.status()["display_visible"])
+
+
 def test_indicator_tracks_geometry_and_region(desktop):
     api, make = desktop
     b = make()
@@ -439,6 +467,41 @@ def test_display_replaces_layer_without_input(desktop):
         api.move.assert_not_called()
         api.mouse.assert_not_called()
         api.post.assert_not_called()
+
+
+def test_slow_png_uploads_do_not_block_or_restore_cleared_hints(desktop, monkeypatch):
+    _, make = desktop
+    b = make(display_mode="overlay")
+    png = BytesIO()
+    Image.new("RGBA", (120, 80), "red").save(png, "PNG")
+    data = png.getvalue()
+    with BridgeServer(b, port=0) as server:
+        handler = server._httpd.RequestHandlerClass
+        read_body = handler._read_body
+        started = threading.Barrier(3, timeout=3)
+
+        def observed_read(self, limit, closing):
+            if self.headers.get("X-Slow"):
+                started.wait()
+            return read_body(self, limit, closing)
+
+        monkeypatch.setattr(handler, "_read_body", observed_read)
+        with closing(http.client.HTTPConnection(*server.server_address, timeout=3)) as first, \
+                closing(http.client.HTTPConnection(*server.server_address, timeout=3)) as second:
+            for client in (first, second):
+                client.request("POST", "/display", data[:1], {
+                    "Content-Type": "image/png", "Content-Length": str(len(data)), "X-Slow": "1"})
+            started.wait()
+            assert display_request(server, data, "image/png")[1]["reason"] == "display_busy"
+            assert display_request(server, {"x": 8, "y": 8})[0] == 200
+            assert display_request(server)[0] == 200
+            for client in (first, second):
+                client.send(data[1:])
+                response = client.getresponse()
+                assert response.status == 409
+                assert json.loads(response.read())["reason"] == "display_superseded"
+        assert not b.status()["display_visible"]
+        assert display_request(server, data, "image/png")[0] == 200
 
 
 def test_display_validates_payload_before_replacing(desktop):

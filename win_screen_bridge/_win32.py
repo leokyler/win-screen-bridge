@@ -308,6 +308,7 @@ _info = _bind(user, "GetMonitorInfoW", B, H, c.POINTER(_Monitor))
 _begin = _bind(user, "BeginPaint", DC, H, c.POINTER(_Paint))
 _end = _bind(user, "EndPaint", B, H, c.POINTER(_Paint))
 _invalidate = _bind(user, "InvalidateRect", B, H, RECTP, B)
+_update_window = _bind(user, "UpdateWindow", B, H)
 _set_title = _bind(user, "SetWindowTextW", B, H, w.LPCWSTR)
 _fill = _bind(user, "FillRect", I, DC, RECTP, w.HBRUSH)
 _brush = _bind(gdi, "GetStockObject", OBJ, I)
@@ -367,6 +368,7 @@ class PreviewWindow:
             _set_title(self.hwnd, caption)
             self._caption = caption
         _invalidate(self.hwnd, None, False)
+        _update_window(self.hwnd)  # Dispatch WM_PAINT before publishing visibility.
 
     def _draw(self, dc):
         r = w.RECT()
