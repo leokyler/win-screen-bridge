@@ -86,10 +86,27 @@ The service checks the visible bounding rectangles of top-level windows, so tran
 | `--click-mode mouse` | Uses the system cursor and SendInput. The default button hold time is 35 ms. |
 | `--click-mode message` | Posts button-down and button-up messages to the window or child control at the specified point without moving the cursor. Applications may ignore messages or change focus. There is no fallback to system clicks. |
 | `--click-mode disabled` | Blocks automated clicks. Capture, queries and any explicitly enabled display remain available. |
-| `--display-mode disabled` | Default. No display window is created. |
+| `--capture-indicator on` / `off` | Marks the capture area on the desktop. On by default for live targets, independent of display mode. |
+| `--display-mode disabled` | Default. Rejects caller annotations. The capture indicator remains available. |
 | `--display-mode overlay` | Shows a click-through layer on the capture area. Independent of click mode. |
 | `--display-mode preview` | Opens a movable, resizable, read-only window. |
 | `--preview-base capture` / `blank` | Preview only. Use live frames (default) or a black canvas. |
+
+### Capture indicator
+
+A two-pixel outline with heavier corners marks the client area or fixed region. It passes clicks through and is excluded from screenshots. On the original window, caller annotations appear above the outline. Expiring or deleting a hint leaves the outline intact.
+
+| `GET /status` → `indicator_state` | Meaning |
+|---|---|
+| `idle` | Gray. Bound and waiting for a caller to capture a frame. |
+| `active` | Green for two seconds after each successful caller capture. Local preview refreshes and failed captures do not extend this time. |
+| `stopped` | Red for 0.8 seconds after Esc/F12, then hidden. Emergency stop still allows `/frame` requests. Exit the service to end access. |
+| `hidden` | The target is covered, unavailable, outside the valid region, or the stop signal has faded. When visibility returns, the outline can reappear without restoring old hints. |
+| `off` | Disabled with `--capture-indicator off`. |
+
+`capture_indicator` reports the configured setting. `display_visible` tracks only the caller's layer. The outline indicates recent capture activity, not whether a client saved a recording. In `window` mode PrintWindow can still capture a covered target.
+
+The indicator requires Windows 10 version 2004 or later and support for capture exclusion. If initialization fails, the service reports an error. To run without display windows, use `--capture-indicator off --display-mode disabled`. Replay never opens an indicator.
 
 ### Fixed regions and image coordinates
 

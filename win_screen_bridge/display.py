@@ -11,6 +11,27 @@ from PIL import Image, ImageDraw
 
 BODY_LIMITS = {"application/json": 65536, "image/png": 16 * 1024 * 1024}
 DEFAULT_TTL = 3000
+INDICATOR_COLORS = {"idle": "#94A3B8", "active": "#22C55E", "stopped": "#EF4444"}
+
+
+def indicator_layer(size: tuple[int, int], state: str) -> Image.Image:
+    """A two-pixel inset outline with heavier corners, clipped to the capture."""
+    width, height = size
+    layer = Image.new("RGBA", size)
+    draw = ImageDraw.Draw(layer)
+    color = INDICATOR_COLORS[state]
+    thin = min(2, width, height)
+    draw.rectangle((0, 0, width - 1, height - 1), outline=color, width=thin)
+    length = min(18, min(size) // 4)
+    thick = min(4, length)
+    if thick > thin:
+        for x in (0, width - length):
+            for y in (0, height - length):
+                dx = 0 if x == 0 else length - thick
+                dy = 0 if y == 0 else length - thick
+                draw.rectangle((x + dx, y, x + dx + thick - 1, y + length - 1), fill=color)
+                draw.rectangle((x, y + dy, x + length - 1, y + dy + thick - 1), fill=color)
+    return layer
 
 
 def _integer(value: object, low: int, high: int) -> int:

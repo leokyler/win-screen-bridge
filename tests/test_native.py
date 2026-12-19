@@ -48,7 +48,7 @@ def test_native_capture_and_partial_cover():
         for mode in ("window", "screen", "region"):
             region = (90, 90, 40, 20) if mode == "region" else None
             backend = Win32WindowBackend(title, capture_mode=mode, region=region,
-                                         click_mode="disabled")
+                                         click_mode="disabled", capture_indicator="off")
             backends.append(backend)
             frame = backend.capture_image()
             assert frame is not None, mode
@@ -127,6 +127,31 @@ def display_target():
 
 @pytest.mark.skipif(sys.platform != "win32" or os.getenv("BRIDGE_TEST_WINDOWS") != "1",
                     reason="requires opt-in interactive Windows desktop")
+def test_native_indicator_without_display(display_target):
+    from win_screen_bridge import _win32 as n
+
+    title, target = display_target
+    with closing(Win32WindowBackend(title, click_mode="disabled")) as b:
+        assert b._display is None
+        border = b._overlay.hwnd
+
+        def wait_state(state):
+            end = time.monotonic() + 3
+            while b.status()["indicator_state"] != state:
+                assert time.monotonic() < end
+                time.sleep(0.02)
+            assert n.visible(border) and n.client_rect(border) == b._area()
+
+        wait_state("idle")
+        assert n.hit(target, 81, 81) == target
+        assert b.capture_image().getpixel((1, 1)) == (255, 255, 255)
+        wait_state("active")
+        wait_state("idle")
+    assert not n.visible(border)
+
+
+@pytest.mark.skipif(sys.platform != "win32" or os.getenv("BRIDGE_TEST_WINDOWS") != "1",
+                    reason="requires opt-in interactive Windows desktop")
 def test_native_overlay(display_target):
     from win_screen_bridge import _win32 as n
 
@@ -151,7 +176,9 @@ def test_native_overlay(display_target):
             assert n.covered(hwnd) and not n.covered(hwnd, layer)
             assert b.capture_image().tobytes() == frame.tobytes()
             b.display(None)
-            assert not n.visible(layer)
+            assert n.visible(layer) and not b.status()["display_visible"]
+            assert n.hit(hwnd, b._area().x + 1, b._area().y + 1) == hwnd
+            assert b.capture_image().tobytes() == frame.tobytes()
             if mode == "screen":
                 _check_http_overlay(server, frame, layer)
         assert b._display.hwnd is None
@@ -188,10 +215,12 @@ def test_native_preview(display_target):
         assert n.visible(preview) and foreground() == before
         _, _, width, height = n.client_rect(preview)
         wait_until(lambda: sample(width//2, height//2) == 0xFFFFFF)
+        wait_until(lambda: b.status()["indicator_state"] == "idle")
         # Move preview above the target. Only the capture path can ignore it.
         assert n._position(preview, -1, 60, 60, 440, 240, 0x10)
         assert n._position(target, preview, 0, 0, 0, 0, 0x13)
-        wait_until(lambda: n.covered(target))
+        wait_until(lambda: n.covered(target, b._overlay.hwnd))
+        wait_until(lambda: b.status()["indicator_state"] == "hidden")
         assert b.status()["reason"] == "target_covered"
         frame = b.capture_image()
         assert frame and frame.getpixel((50, 32)) == (255, 255, 255)

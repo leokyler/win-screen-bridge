@@ -1,4 +1,5 @@
 """Exercise the real policy with all desktop input replaced by a mock."""
+from contextlib import closing
 import http.client
 from io import BytesIO
 import json
@@ -113,7 +114,7 @@ def test_message_targets_child_without_mouse_fallback(desktop):
 
 def test_no_dispatch_if_occluded_mid_click_or_wrong_hit(desktop):
     api, make = desktop
-    b = make()
+    b = make(capture_indicator="off")  # deterministic sequence of guard checks
     api.covered.side_effect = [False, True]
     assert b.click_checked(1, 1) == "target_covered"
     api.covered.side_effect = None
@@ -203,7 +204,7 @@ def test_slow_capture_is_bounded_and_status_available(desktop):
 
 def test_reject_covered_or_stale_desktop_frames(desktop):
     api, make = desktop
-    b = make()
+    b = make(capture_indicator="off")
     api.covered.return_value = True
     assert b.capture_image() is None
     api.capture.assert_not_called()
@@ -301,7 +302,7 @@ def test_display_default_replay_and_auth(desktop, tmp_path):
     api, make = desktop
     assert build_parser().parse_args(["serve"]).display_mode == "disabled"
     assert main(["serve", "--replay", str(tmp_path), "--display-mode", "overlay"]) == 2
-    with BridgeServer(make(), port=0) as server:
+    with BridgeServer(make(capture_indicator="off"), port=0) as server:
         assert display_request(server, {"x": 1, "y": 2})[1]["reason"] == "display_disabled"
         assert display_request(server)[0] == 409
         assert request(server, "/status")[1]["display_visible"] is False
@@ -313,9 +314,111 @@ def test_display_default_replay_and_auth(desktop, tmp_path):
     api.destroy_window.assert_called_once()
 
 
+def test_indicator_default_activity_and_stop(desktop):
+    api, make = desktop
+    parser = build_parser()
+    assert parser.parse_args(["serve"]).capture_indicator == "on"
+    assert parser.parse_args(["serve", "--capture-indicator", "off"]).capture_indicator == "off"
+    with pytest.raises(ValueError):
+        make(capture_indicator="bogus")
+    b = make(click_mode="disabled")
+
+    def state():
+        return b.status()["indicator_state"]
+
+    with BridgeServer(b, port=0) as server:
+        wait_for(lambda: state() == "idle")
+        assert display_request(server, {"x": 10, "y": 10})[0] == 409
+        status = request(server, "/status")[1]
+        assert status["capture_indicator"] == "on" and not status["display_visible"]
+        assert status["display_mode"] == "disabled"
+        api.capture.assert_not_called()
+        api.capture.return_value = None
+        assert request(server, "/frame")[0] == 204
+        assert state() == "idle"
+        api.capture.return_value = Image.new("RGB", (120, 80))
+        with closing(http.client.HTTPConnection(*server.server_address, timeout=2)) as client:
+            client.request("GET", "/frame")
+            response = client.getresponse()
+            assert response.status == 200 and response.read()
+        wait_for(lambda: state() == "active")
+        assert api.paint_overlay.call_args.args[-1][:4] == bytes([94, 197, 34, 255])
+        assert 1.5 < b._active_until - time.monotonic() <= 2
+        b._active_until = time.monotonic() - 1
+        wait_for(lambda: state() == "idle")
+        api.stop_pressed.return_value = True
+        wait_for(lambda: state() == "stopped")
+        assert api.paint_overlay.call_args.args[-1][:4] == bytes([68, 68, 239, 255])
+        wait_for(lambda: state() == "hidden")
+        assert b.is_emergency_stop_pressed()
+        api.hide_overlay.assert_called_once()
+    api.destroy_window.assert_called_once()
+
+
+def test_indicator_shares_overlay_and_restores_only_border(desktop):
+    api, make = desktop
+    b = make(display_mode="overlay")
+
+    def pixel(x, y):
+        start = 4 * (y * 120 + x)
+        return api.paint_overlay.call_args.args[-1][start:start+4]
+
+    with BridgeServer(b, port=0) as server:
+        wait_for(lambda: b.status()["indicator_state"] == "idle")
+        gray = bytes([184, 163, 148, 255])
+        assert pixel(3, 3) == pixel(60, 1) == gray
+        assert pixel(60, 2) == pixel(60, 40) == bytes(4)
+        png = BytesIO()
+        layer = Image.new("RGBA", (120, 80))
+        layer.putpixel((0, 0), (255, 0, 0, 255))
+        layer.putpixel((60, 40), (255, 0, 0, 128))
+        layer.save(png, "PNG")
+        assert display_request(server, png.getvalue(), "image/png")[0] == 200
+        assert pixel(0, 0) == bytes([0, 0, 255, 255])
+        assert pixel(60, 40) == bytes([0, 0, 128, 128])
+        b.capture_image()
+        wait_for(lambda: b.status()["indicator_state"] == "active")
+        assert pixel(0, 0) == bytes([0, 0, 255, 255])
+        assert display_request(server)[0] == 200
+        assert pixel(0, 0) == bytes([94, 197, 34, 255])
+        assert pixel(60, 40) == bytes(4)
+        api.hide_overlay.assert_not_called()
+        b.display(layer, 100)
+        wait_for(lambda: not b.status()["display_visible"])
+        assert pixel(60, 40) == bytes(4)
+        b.display(layer)
+        api.covered.return_value = True
+        wait_for(lambda: b.status()["indicator_state"] == "hidden")
+        assert b.capture_image() is None
+        api.covered.return_value = False
+        wait_for(lambda: b.status()["indicator_state"] == "active")
+        assert not b.status()["display_visible"] and pixel(60, 40) == bytes(4)
+        api.create_overlay.assert_called_once()
+
+
+def test_indicator_tracks_geometry_and_region(desktop):
+    api, make = desktop
+    b = make()
+    wait_for(lambda: api.paint_overlay.called)
+    api.client_rect.return_value = (20, 30, 120, 80)
+    wait_for(lambda: api.move_overlay.called)
+    api.paint_overlay.assert_called_once()
+    api.client_rect.return_value = (20, 30, 150, 90)
+    wait_for(lambda: api.paint_overlay.call_args.args[3] == (150, 90))
+    b.close()
+    b = make(capture_mode="region", region=(24, 34, 20, 12))
+    wait_for(lambda: b.status()["indicator_state"] == "idle")
+    assert api.paint_overlay.call_args.args[1:4] == (24, 34, (20, 12))
+    api.client_rect.return_value = (50, 60, 150, 90)
+    wait_for(lambda: b.status()["indicator_state"] == "hidden")
+    api.client_rect.return_value = (21, 31, 150, 90)
+    wait_for(lambda: b.status()["indicator_state"] == "idle")
+    assert api.paint_overlay.call_args.args[1:4] == (24, 34, (20, 12))
+
+
 def test_display_replaces_layer_without_input(desktop):
     api, make = desktop
-    backend = make(click_mode="disabled", display_mode="overlay")
+    backend = make(click_mode="disabled", display_mode="overlay", capture_indicator="off")
     with BridgeServer(backend, port=0) as server:
         assert display_request(server, {"x": 30, "y": 20}) == (200, {"ok": True})
         status = request(server, "/status")[1]
@@ -340,7 +443,7 @@ def test_display_replaces_layer_without_input(desktop):
 
 def test_display_validates_payload_before_replacing(desktop):
     api, make = desktop
-    backend = make(display_mode="overlay")
+    backend = make(display_mode="overlay", capture_indicator="off")
     rect = dict(type="rect", x=100, y=60, width=20, height=20, color="#FF000088", stroke=2)
     with BridgeServer(backend, port=0) as server:
         assert display_request(server, {"shapes": [rect]})[0] == 200
@@ -433,7 +536,7 @@ def test_preview_options(desktop, tmp_path):
     api.PreviewWindow.side_effect = OSError("affinity")
     with pytest.raises(OSError):
         make(display_mode="preview")
-    api.create_overlay.assert_not_called()
+    api.destroy_window.assert_called_once_with(api.create_overlay.return_value)
 
 
 def test_preview_live_composition_and_delete(desktop):
@@ -464,7 +567,7 @@ def test_preview_live_composition_and_delete(desktop):
     api.move.assert_not_called()
     api.mouse.assert_not_called()
     api.post.assert_not_called()
-    api.destroy_window.assert_called_once()
+    assert api.destroy_window.call_count == 2
 
 
 def test_preview_blank_png_and_guards(desktop):
@@ -479,7 +582,7 @@ def test_preview_blank_png_and_guards(desktop):
         assert display_request(server, png.getvalue(), "image/png", "?ttl_ms=200")[0] == 200
         assert paint.call_args.args[0].getpixel((0, 0)) == (50, 100, 0)
         assert b.click_checked(1, 1) == "target_covered"
-        api.covered.assert_called_with(42, None)
+        api.covered.assert_called_with(42, b._overlay.hwnd)
         wait_for(lambda: not b.status()["display_visible"])
         assert paint.call_args.args[0] is None
         assert display_request(server, {"x": 1, "y": 1})[0] == 200

@@ -121,7 +121,7 @@ def _frame(hwnd: int) -> w.RECT | None:
     return None
 
 
-def covered(hwnd: int, ignore: int | None = None) -> bool:
+def covered(hwnd: int, ignore: int | None = None, preview: int | None = None) -> bool:
     """Conservative rectangle intersection across windows higher in Z order."""
     target = _frame(hwnd)
     if target is None:
@@ -132,7 +132,7 @@ def covered(hwnd: int, ignore: int | None = None) -> bool:
             return True
         seen.add(other)
         hwnd = other
-        if other == ignore or not visible(other):
+        if other == ignore or other == preview or not visible(other):
             continue
         r = _frame(other)
         if r is None:

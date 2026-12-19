@@ -86,10 +86,27 @@ uv run win-screen-bridge serve --window "示例文档.txt" --click-mode mouse
 | `--click-mode mouse` | 用系统光标和 SendInput 点击，默认按住 35 毫秒。 |
 | `--click-mode message` | 向命中的窗口或子控件投递按下和释放消息，不移动光标。应用可能忽略消息或改变焦点。失败时不切换为系统点击。 |
 | `--click-mode disabled` | 禁止自动点击，仍可截图、查询和使用已开启的显示功能。 |
-| `--display-mode disabled` | 默认关闭显示，不创建显示窗口。 |
+| `--capture-indicator on` / `off` | 在桌面上标记捕获范围。绑定真实窗口时默认开启，与显示模式独立。 |
+| `--display-mode disabled` | 默认拒绝调用方提交的标注，仍可显示捕获框。 |
 | `--display-mode overlay` | 在捕获区域上显示可穿透的提示层，与点击模式独立。 |
 | `--display-mode preview` | 打开可移动、可调整大小的只读预览窗口。 |
 | `--preview-base capture` / `blank` | 仅用于独立预览。可选实时截图（默认）或黑色空白画布。 |
+
+### 捕获框
+
+捕获框用 2 像素细边和加粗的四角标出客户区或固定区域。鼠标可以穿透，截图中不会出现边框。原窗口上的高亮或 PNG 位于边框上方。提示到期或调用 `DELETE /display` 后，捕获框仍会保留。
+
+| `GET /status` 返回的 `indicator_state` | 含义 |
+|---|---|
+| `idle` | 灰色。已绑定，等待调用方取帧。 |
+| `active` | 绿色。每次调用方成功取帧后保持 2 秒，本地预览自动刷新和失败的取帧不会延长时间。 |
+| `stopped` | 急停后显示红色 0.8 秒，随后隐藏。急停仍允许访问 `/frame`，如需停止截图访问，请退出服务。 |
+| `hidden` | 目标被遮挡、不可用、固定区域失效或急停提示已结束。解除遮挡后，捕获框会恢复，旧高亮不会恢复。 |
+| `off` | 已通过 `--capture-indicator off` 关闭。 |
+
+`capture_indicator` 返回配置值，`display_visible` 仅表示调用方的图层是否显示。捕获框能提示近期取帧活动，无法判断调用方是否保存了录像。`window` 模式下，即使窗口被遮挡，PrintWindow 仍有可能取到画面。
+
+捕获框要求 Windows 10 版本 2004 或更新系统，并且能够将边框排除在截图之外。初始化失败会报错。如需完全不创建显示窗口，请使用 `--capture-indicator off --display-mode disabled`。回放模式始终不显示捕获框。
 
 ### 固定区域与图片坐标
 

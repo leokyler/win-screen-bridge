@@ -12,7 +12,7 @@ from typing import NamedTuple, Protocol
 
 from PIL import Image
 
-from .display import DEFAULT_TTL
+from .display import DEFAULT_TTL, indicator_layer
 
 if sys.platform == "win32":
     from . import _win32 as native
@@ -55,6 +55,7 @@ class Win32WindowBackend:
 
     def __init__(self, title_substring: str = "线下聚会游戏", click_hold_ms: int = 35,
                  *, capture_mode: str = "screen", click_mode: str = "mouse",
+                 capture_indicator: str = "on",
                  display_mode: str = "disabled",
                  preview_base: str | None = None,
                  region: tuple[int, int, int, int] | None = None) -> None:
@@ -64,6 +65,8 @@ class Win32WindowBackend:
             raise ValueError("未知截图或点击模式")
         if display_mode not in ("disabled", "overlay", "preview"):
             raise ValueError("未知显示模式")
+        if capture_indicator not in ("on", "off"):
+            raise ValueError("--capture-indicator 仅支持 on 或 off")
         if preview_base is not None and (display_mode != "preview" or preview_base not in ("capture", "blank")):
             raise ValueError("--preview-base 仅用于 preview 模式，支持 capture 或 blank")
         if (capture_mode == "region") != (region is not None):
@@ -90,14 +93,25 @@ class Win32WindowBackend:
         self._stop = threading.Event()
         self._closed = threading.Event()
         self._input_lock = threading.Lock()
+        self.capture_indicator = capture_indicator
+        self._active_until = 0.0
         self.display_mode = display_mode
         self.preview_base = (preview_base or "capture") if display_mode == "preview" else None
         self._display = None
+        self._overlay = None
+        if capture_indicator == "on" or display_mode == "overlay":
+            self._overlay = _Overlay(self)
         if display_mode == "overlay":
-            self._display = _Overlay(self)
+            self._display = self._overlay
         elif display_mode == "preview":
-            self._display = _Preview(self)
-            self._display.start_capture()
+            try:
+                self._display = _Preview(self)
+                self._display.start_capture()
+            except Exception:
+                self._closed.set()
+                if self._overlay:
+                    self._overlay.close()
+                raise
         self._watcher = threading.Thread(target=self._watch_keys, name="bridge-stop", daemon=True)
         self._watcher.start()
 
@@ -119,6 +133,8 @@ class Win32WindowBackend:
         self._closed.set()
         if self._display:
             self._display.close()
+        if self._overlay and self._overlay is not self._display:
+            self._overlay.close()
         self._watcher.join(timeout=1)
         # Allow a pending button-up to complete before the process exits.
         with self._input_lock:
@@ -139,8 +155,10 @@ class Win32WindowBackend:
 
     def _covered(self, *, capture: bool = False) -> bool:
         # Both display windows are excluded from capture. Only the overlay passes clicks.
-        ignore = self._display if capture or self.display_mode == "overlay" else None
-        return native.covered(self.hwnd, ignore.hwnd if ignore else None)
+        overlay = self._overlay.hwnd if self._overlay else None
+        if capture and self.display_mode == "preview" and self._display:
+            return native.covered(self.hwnd, overlay, self._display.hwnd)
+        return native.covered(self.hwnd, overlay)
 
     def _guard(self, area: Area) -> str | None:
         if self.click_mode == "disabled":
@@ -166,6 +184,8 @@ class Win32WindowBackend:
             reason = "emergency_stopped"
         return dict(target_available=available, area=area._asdict() if area else None,
                     capture_mode=self.capture_mode,
+                    capture_indicator=self.capture_indicator,
+                    indicator_state=self._overlay.indicator_state if self._overlay else "off",
                     display_mode=self.display_mode,
                     display_visible=bool(self._display and self._display.visible.is_set()),
                     preview_base=self.preview_base,
@@ -184,6 +204,12 @@ class Win32WindowBackend:
         self._display.update(layer, ttl_ms)
 
     def capture_image(self) -> Image.Image | None:
+        image = self._capture_image()
+        if image is not None:
+            self._active_until = time.monotonic() + 2
+        return image
+
+    def _capture_image(self) -> Image.Image | None:
         area = self._area()
         window = self.capture_mode == "window"
         if not window and self._covered(capture=True):
@@ -275,9 +301,6 @@ class _Display:
     def close(self) -> None:
         self._thread.join(timeout=2)
 
-    def _prepare(self, layer: Image.Image):
-        return layer.convert("RGBA")
-
     def update(self, layer: Image.Image | None, ttl_ms: int) -> None:
         if not self._thread.is_alive() or self.backend._closed.is_set():
             raise TargetUnavailable("display_unavailable")
@@ -285,7 +308,7 @@ class _Display:
         if layer is not None:
             if layer.size != self.backend.display_size() or not 1 <= ttl_ms <= 60000:
                 raise TargetUnavailable("target_changed")
-            data = layer.size, self._prepare(layer)
+            data = layer.size, layer.convert("RGBA")
         result = Future()
         try:
             self._commands.put_nowait((data, ttl_ms, result))
@@ -348,34 +371,93 @@ class _Display:
 
 
 class _Overlay(_Display):
+    """One click-through surface for the service border and the optional caller layer."""
+
     def _create(self):
-        return native.create_overlay()
+        self._layer = None
+        self._painted = None
+        self._stop_until = None
+        self.indicator_state = "hidden" if self.backend.capture_indicator == "on" else "off"
+        try:
+            return native.create_overlay()
+        except (RuntimeError, OSError) as exc:
+            if self.backend.display_mode == "disabled":
+                raise RuntimeError(f"无法初始化捕获框，可用 --capture-indicator off 关闭：{exc}") from exc
+            raise
 
-    def _prepare(self, layer: Image.Image):
-        return layer.convert("RGBa").tobytes("raw", "BGRa")
-
-    def _show(self, area, pixels):
-        native.paint_overlay(self.hwnd, area.x, area.y, area[2:], pixels)
+    def _show(self, area, layer):
+        self._layer = layer
+        self._paint(area, self._state(time.monotonic()), changed=True)
         self.visible.set()
 
-    def _clear(self) -> None:
-        native.hide_overlay(self.hwnd)
+    def _state(self, now):
+        if self.backend.capture_indicator == "off":
+            return "off"
+        if self.backend._stop.is_set():
+            if self._stop_until is None:
+                self._stop_until = now + 0.8
+            return "stopped" if now < self._stop_until else "hidden"
+        return "active" if now < self.backend._active_until else "idle"
+
+    def _paint(self, area, state, *, changed):
+        # A move only changes the destination. Rebuild pixels on size, layer or color changes.
+        size = area[2:]
+        if changed or not self._painted or self._painted[2:] != size or self.indicator_state != state:
+            image = self._layer
+            if state != "off":
+                border = indicator_layer(size, state)
+                image = Image.alpha_composite(border, image) if image else border
+            pixels = image.convert("RGBa").tobytes("raw", "BGRa")
+            # Large PNGs can take long enough to composite for the target to change.
+            if self.backend._area() != area or self.backend._covered():
+                raise TargetUnavailable("target_changed")
+            if self._layer and self.backend.is_emergency_stop_pressed():
+                raise TargetUnavailable("emergency_stopped")
+            native.paint_overlay(self.hwnd, area.x, area.y, size, pixels)
+        elif self._painted != area:
+            native.move_overlay(self.hwnd, area.x, area.y)
+        self._painted = area
+        self.indicator_state = state
+
+    def _drop_layer(self):
         self.visible.clear()
         self._area = None
+        self._layer = None
 
-    def _refresh(self) -> None:
-        if self._area is None:
+    def _clear(self) -> None:
+        self._refresh(clear=True)
+
+    def _hide(self):
+        self._drop_layer()
+        if self._painted:
+            native.hide_overlay(self.hwnd)
+            self._painted = None
+        if self.indicator_state != "off":
+            self.indicator_state = "hidden"
+
+    def _refresh(self, clear=False) -> None:
+        if self.backend._closed.is_set():
+            return
+        now = time.monotonic()
+        state = self._state(now)
+        if state == "hidden" or (state == "off" and not self._layer):
+            self._hide()
             return
         try:
-            if time.monotonic() >= self._deadline:
-                self._clear()
+            area = self.backend._area()
+            if area.width * area.height > 36_000_000 or self.backend._covered():
+                self._hide()
                 return
-            current = self._target(self._area[2:])
-            if current != self._area:
-                native.move_overlay(self.hwnd, current.x, current.y)
-                self._area = current
+            changed = self._layer is not None and (
+                clear or self.backend._stop.is_set() or now >= self._deadline or self._layer.size != area[2:])
+            if changed:
+                self._drop_layer()
+            if state == "off" and self._layer is None:
+                self._hide()
+                return
+            self._paint(area, state, changed=changed)
         except (TargetUnavailable, OSError):
-            self._clear()
+            self._hide()
 
 
 class _Preview(_Display):
@@ -406,7 +488,8 @@ class _Preview(_Display):
             image = None
             if native.visible(self.hwnd):
                 try:
-                    image = self.backend.capture_image()
+                    # Local preview refresh is independent of caller activity.
+                    image = self.backend._capture_image()
                 except (TargetUnavailable, OSError, ValueError):
                     pass
             if self.backend._stop.is_set():

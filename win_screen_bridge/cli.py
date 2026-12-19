@@ -87,6 +87,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                 title_substring=args.window,
                 click_hold_ms=args.click_hold_ms,
                 capture_mode=args.capture_mode,
+                capture_indicator=args.capture_indicator,
                 click_mode=args.click_mode,
                 display_mode=args.display_mode,
                 preview_base=args.preview_base,
@@ -102,7 +103,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     host, port = server.server_address
     print(f"监听 http://{host}:{port} | 目标：{backend.describe()} | 鉴权：{'已开启' if args.token else '无'}")
     if args.replay is None:
-        print(f"截图 {args.capture_mode} | 点击 {args.click_mode} | 显示 {args.display_mode} | ESC / F12 锁定急停，重启解除。")
+        print(f"截图 {args.capture_mode} | 捕获框 {args.capture_indicator} | 点击 {args.click_mode} | "
+              f"显示 {args.display_mode} | ESC / F12 锁定急停，重启解除。")
     print("Ctrl+C 停止服务。")
     try:
         server.serve_forever()
@@ -129,6 +131,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--token", default=os.environ.get("WIN_SCREEN_BRIDGE_TOKEN", ""),
                          help="Bearer 令牌，非本机监听必填，也可由 WIN_SCREEN_BRIDGE_TOKEN 提供")
     p_serve.add_argument("--capture-mode", choices=("screen", "window", "region"), default="screen")
+    p_serve.add_argument("--capture-indicator", choices=("on", "off"), default="on",
+                         help="标出捕获范围，默认开启。灰色表示已绑定，绿色表示最近 2 秒内成功取帧")
     p_serve.add_argument("--region", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
                          help="固定屏幕区域，物理像素，须完整位于绑定窗口客户区内")
     p_serve.add_argument("--click-mode", choices=("mouse", "message", "disabled"), default="mouse")
