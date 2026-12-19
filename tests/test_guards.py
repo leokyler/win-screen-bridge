@@ -310,7 +310,7 @@ def test_display_default_replay_and_auth(desktop, tmp_path):
         for body in ({"x": 1, "y": 2}, None):
             assert display_request(server, body)[0] == 401
             assert display_request(server, body, token="secret")[0] == 200
-    api.destroy_overlay.assert_called_once()
+    api.destroy_window.assert_called_once()
 
 
 def test_display_replaces_layer_without_input(desktop):
@@ -420,3 +420,99 @@ def test_overlay_startup_failure_does_not_fall_back(desktop):
     with pytest.raises(OSError, match="affinity"):
         make(display_mode="overlay")
     api.paint_overlay.assert_not_called()
+
+
+def test_preview_options(desktop, tmp_path):
+    api, make = desktop
+    args = build_parser().parse_args(["serve", "--display-mode", "preview", "--preview-base", "blank"])
+    assert (args.display_mode, args.preview_base) == ("preview", "blank")
+    assert main(["serve", "--replay", str(tmp_path), "--display-mode", "preview"]) == 2
+    assert main(["serve", "--preview-base", "blank"]) == 2
+    with pytest.raises(ValueError):
+        make(display_mode="overlay", preview_base="blank")
+    api.PreviewWindow.side_effect = OSError("affinity")
+    with pytest.raises(OSError):
+        make(display_mode="preview")
+    api.create_overlay.assert_not_called()
+
+
+def test_preview_live_composition_and_delete(desktop):
+    api, make = desktop
+    paint = api.PreviewWindow.return_value.paint
+    source = Image.new("RGB", (120, 80), "white")
+    api.capture.return_value = source
+    b = make(display_mode="preview", click_mode="disabled")
+    with BridgeServer(b, port=0, token="secret") as server:
+        wait_for(lambda: paint.call_args.args[0] is source)
+        assert paint.call_args.args[0] is source
+        assert b.status()["preview_base"] == "capture"
+        assert not b.status()["display_visible"]
+        point = {"x": 42, "y": 42, "color": "#FF000080"}
+        assert display_request(server, point)[0] == 401
+        assert display_request(server, point, token="secret")[0] == 200
+        assert paint.call_args.args[0].getpixel((26, 26)) == (255, 127, 127)
+        assert source.getpixel((26, 26)) == (255, 255, 255)
+        assert b.status()["display_visible"]
+        api.capture.return_value = Image.new("RGB", source.size, "black")
+        wait_for(lambda: paint.call_args.args[0].getpixel((26, 26)) == (128, 0, 0))
+        assert display_request(server, token="secret")[0] == 200
+        assert paint.call_args.args[0] is api.capture.return_value
+        assert not b.status()["display_visible"]
+        api.covered.return_value = True
+        wait_for(lambda: paint.call_args.args[0] is None)
+        assert display_request(server, point, token="secret")[1]["reason"] == "target_covered"
+    api.move.assert_not_called()
+    api.mouse.assert_not_called()
+    api.post.assert_not_called()
+    api.destroy_window.assert_called_once()
+
+
+def test_preview_blank_png_and_guards(desktop):
+    api, make = desktop
+    paint = api.PreviewWindow.return_value.paint
+    b = make(display_mode="preview", preview_base="blank",
+             capture_mode="region", region=(-80, 40, 30, 20))
+    api.covered.return_value = True
+    with BridgeServer(b, port=0) as server:
+        png = BytesIO()
+        Image.new("RGBA", (30, 20), (100, 200, 0, 128)).save(png, format="PNG")
+        assert display_request(server, png.getvalue(), "image/png", "?ttl_ms=200")[0] == 200
+        assert paint.call_args.args[0].getpixel((0, 0)) == (50, 100, 0)
+        assert b.click_checked(1, 1) == "target_covered"
+        api.covered.assert_called_with(42, None)
+        wait_for(lambda: not b.status()["display_visible"])
+        assert paint.call_args.args[0] is None
+        assert display_request(server, {"x": 1, "y": 1})[0] == 200
+        api.client_rect.return_value = (10, 10, 120, 80)
+        wait_for(lambda: not b.status()["display_visible"])
+        api.capture.assert_not_called()
+
+
+def test_preview_blocked_capture_expires_and_stops(desktop):
+    api, make = desktop
+    paint = api.PreviewWindow.return_value.paint
+    api.covered.return_value = True
+    b = make(display_mode="preview", capture_mode="window")
+    wait_for(lambda: paint.call_args.args[0] is not None)
+    release = threading.Event()
+    blocked = threading.Event()
+
+    def slow_capture(*args):
+        blocked.set()
+        release.wait(3)
+        return Image.new("RGB", (120, 80))
+
+    api.capture.side_effect = slow_capture
+    try:
+        assert blocked.wait(1)
+        layer = Image.new("RGBA", (120, 80), "red")
+        b.display(layer, 100)
+        wait_for(lambda: not b.status()["display_visible"])
+        b.display(layer)
+        api.stop_pressed.return_value = True
+        wait_for(lambda: paint.call_args.args[0] is None)
+        assert not b.status()["display_visible"]
+        with pytest.raises(cap.TargetUnavailable, match="emergency_stopped"):
+            b.display(layer)
+    finally:
+        release.set()

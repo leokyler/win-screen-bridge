@@ -10,6 +10,7 @@ Capture a Windows application window over HTTP, highlight where a person should 
 |---|---|---|
 | Monitoring and OCR | `screen` + `disabled` | Capture frames periodically to read text or detect UI changes |
 | Guided manual clicks | `--click-mode disabled --display-mode overlay` | Highlight controls on the original window while a person operates it |
+| Annotated preview | `--click-mode disabled --display-mode preview` | Inspect highlights or a client-rendered PNG in a separate window |
 | Fixed-area capture | `region` + `disabled` | Read only a dashboard value or preview pane |
 | Desktop UI testing | `screen` + `mouse` | Locate a button in a frame, click it, and check the result |
 | Native controls | `window` + `message` | Send messages to a control to test application compatibility |
@@ -85,8 +86,10 @@ The service checks the visible bounding rectangles of top-level windows, so tran
 | `--click-mode mouse` | Uses the system cursor and SendInput. The default button hold time is 35 ms. |
 | `--click-mode message` | Posts button-down and button-up messages to the window or child control at the specified point without moving the cursor. Applications may ignore messages or change focus. There is no fallback to system clicks. |
 | `--click-mode disabled` | Blocks automated clicks. Capture, queries and any explicitly enabled display remain available. |
-| `--display-mode disabled` | Default. No overlay window is created. |
+| `--display-mode disabled` | Default. No display window is created. |
 | `--display-mode overlay` | Shows a click-through layer on the capture area. Independent of click mode. |
+| `--display-mode preview` | Opens a movable, resizable, read-only window. |
+| `--preview-base capture` / `blank` | Preview only. Use live frames (default) or a black canvas. |
 
 ### Fixed regions and image coordinates
 
@@ -102,7 +105,7 @@ The region must fit entirely inside the bound window's client area at startup an
 
 ## Highlighting a manual click
 
-Start the bridge with both options below. **The default click mode is still `mouse`.** Overlay mode requires Windows 10 version 2004 or newer and the ability to exclude the layer from capture. If initialization fails the service refuses to start. Replay cannot display overlays.
+Start the bridge with both options below. **The default click mode is still `mouse`.** Both display modes require Windows 10 version 2004 or newer and the ability to exclude the display window from capture. If initialization fails the service refuses to start. Replay cannot use either mode.
 
 ```powershell
 uv run win-screen-bridge serve --window "Example.txt" --click-mode disabled --display-mode overlay
@@ -139,6 +142,19 @@ Each successful POST replaces the entire layer. Set `ttl_ms` once, in the query 
 
 The overlay is excluded from `/frame`. Only this instance's own overlay is ignored by occlusion checks. Other windows still trigger the usual safeguards. A hint can appear while the cursor is outside the target. The click guards remain unchanged.
 
+## Independent preview
+
+```powershell
+uv run win-screen-bridge serve --window "Example.txt" --click-mode disabled --display-mode preview
+```
+
+The preview opens without taking focus. Move it beside the application or to a second monitor. Use the same JSON and PNG requests shown above. The preview scales the combined image to fit, preserving its aspect ratio. Keep using original frame pixels for coordinates and PNG dimensions. Click the original application to operate it. The preview never forwards input.
+
+- **Live frames** (`--preview-base capture`, default) refresh up to eight times per second, independently of HTTP requests. The preview goes black while waiting for a usable frame. In `screen` and `region` modes, other windows covering the target interrupt capture and clear hints. The preview itself is excluded from capture, but overlapping the target still blocks automated clicks. `window` mode uses the usual PrintWindow behavior.
+- **Client-rendered view** (`--preview-base blank`) skips background capture. Draw on black using JSON or send a complete PNG. The canvas still follows the bound capture dimensions. The target may be covered, but must remain available.
+
+Expiry and `DELETE /display` clear the annotation and leave the base visible. Closing the preview hides it until the next successful POST. Minimizing pauses refresh and clears the hint. A changed capture size, lost target, invalid region or emergency stop also clears the hint. Esc/F12 stops preview refresh until restart. `/frame` always returns the original capture.
+
 ## Access control
 
 Keep the loopback address for local access. Try it first with WSL2 mirrored networking as well. Binding to a non-loopback address requires a bearer token. Set it via `WIN_SCREEN_BRIDGE_TOKEN` or `--token`. You can also enable authentication locally. Once enabled, every endpoint requires `Authorization: Bearer <token>`.
@@ -162,7 +178,7 @@ Binding to `0.0.0.0` listens on all IPv4 interfaces. Prefer a specific interface
 | `POST /display` | Replace the layer using `application/json` (up to 64 KiB) or `image/png` (up to 16 MiB). Maximum 36 million pixels. |
 | `DELETE /display` | Clear the layer, even if already empty. Send no body. |
 
-For a live target, `GET /status` includes `display_mode` and `display_visible`. Display requests return `200` with `{"ok":true}` on success. Check `reason` on failure. Invalid data or mismatched PNG dimensions return 400, disabled display 409, excess bytes 413 and unsupported media 415. A busy display, emergency stop or unavailable/covered target returns 503. Fetch a fresh frame before retrying a stale hint.
+For a live target, `GET /status` includes `display_mode`, `preview_base` (null outside preview) and `display_visible` (whether a caller's layer is displayed, independent of the base). Display requests return `200` with `{"ok":true}` on success. Check `reason` on failure. Invalid data or mismatched PNG dimensions return 400, disabled display 409, excess bytes 413 and unsupported media 415. A busy display, emergency stop, unavailable target or blocked screen capture returns 503. Fetch a fresh frame before retrying a stale hint.
 
 ### Handling click results
 
@@ -207,11 +223,9 @@ Each `/frame` request reads the next image. After the last image, the service re
 uv run pytest -q
 ```
 
-Tests mock input calls. To verify live Windows capture and overlay behavior, set `$env:BRIDGE_TEST_WINDOWS = "1"` before running the tests. The tests briefly display small color patches and a click-through layer without sending real clicks.
+Tests mock input calls. To verify live Windows capture and display behavior, set `$env:BRIDGE_TEST_WINDOWS = "1"` before running the tests. The tests briefly display small color patches, a click-through layer and a preview window without sending real clicks.
 
 ## Future work
-
-**Independent preview window (planned).** A future `--display-mode preview` would reuse `/display` for JSON hints and client-rendered PNGs. It could show the captured frame beneath annotations or a blank canvas for a complete client-rendered view, with proportional scaling. Only `disabled` and `overlay` are available today.
 
 Each service currently binds to one window. A future multi-window service could maintain a list of authorized targets, select windows by ID, serialize access to the system mouse, and manage emergency stops centrally. For now, avoid running multiple instances that can control the system mouse at the same time.
 

@@ -83,24 +83,21 @@ def _check_http_overlay(server, frame, layer):
             n._show(cover, 4)
             end = time.monotonic() + 2
             while n.visible(layer) and time.monotonic() < end:
-                n.pump_overlay()
+                n.pump_messages()
                 time.sleep(0.01)
             assert not n.visible(layer)
             client.request("GET", "/frame")
             assert client.getresponse().status == 204
         finally:
-            n.destroy_overlay(cover)
+            n.destroy_window(cover)
 
 
-@pytest.mark.skipif(sys.platform != "win32" or os.getenv("BRIDGE_TEST_WINDOWS") != "1",
-                    reason="requires opt-in interactive Windows desktop")
-def test_native_overlay():
+@pytest.fixture
+def display_target():
     from win_screen_bridge import _win32 as n
 
     n.enable_dpi()
-    foreground = n._bind(n.user, "GetForegroundWindow", w.HWND)
-    flush = n._bind(n.dwm, "DwmFlush", c.c_long)
-    title = f"BridgeOverlayTest-{os.getpid()}"
+    title = f"BridgeDisplayTest-{os.getpid()}"
     ready = Future()
     stop = threading.Event()
 
@@ -112,9 +109,9 @@ def test_native_overlay():
             n._show(hwnd, 4)
             ready.set_result(hwnd)
             while not stop.wait(0.005):
-                n.pump_overlay()
+                n.pump_messages()
         finally:
-            n.destroy_overlay(hwnd)
+            n.destroy_window(hwnd)
 
     thread = threading.Thread(target=fixture, daemon=True)
     thread.start()
@@ -122,28 +119,103 @@ def test_native_overlay():
         hwnd = ready.result(2)
         assert hwnd
         time.sleep(0.15)
-        for mode in ("screen", "region", "window"):
-            region = (90, 90, 40, 20) if mode == "region" else None
-            b = Win32WindowBackend(title, capture_mode=mode, region=region,
-                                   click_mode="disabled", display_mode="overlay")
-            with BridgeServer(b, port=0) as server:
-                frame = b.capture_image()
-                assert frame and frame.getpixel((10, 10)) == (255, 255, 255)
-                before = foreground()
-                b.display(Image.new("RGBA", frame.size, (0, 0, 255, 220)), 3000)
-                time.sleep(0.1)
-                flush()
-                layer = b._overlay.hwnd
-                assert n.visible(layer) and n.client_rect(layer) == b._area()
-                assert foreground() == before
-                assert n.hit(hwnd, 100, 100) == hwnd
-                assert n.covered(hwnd) and not n.covered(hwnd, layer)
-                assert b.capture_image().tobytes() == frame.tobytes()
-                b.display(None)
-                assert not n.visible(layer)
-                if mode == "screen":
-                    _check_http_overlay(server, frame, layer)
-            assert b._overlay.hwnd is None
+        yield title, hwnd
     finally:
         stop.set()
         thread.join(2)
+
+
+@pytest.mark.skipif(sys.platform != "win32" or os.getenv("BRIDGE_TEST_WINDOWS") != "1",
+                    reason="requires opt-in interactive Windows desktop")
+def test_native_overlay(display_target):
+    from win_screen_bridge import _win32 as n
+
+    foreground = n._bind(n.user, "GetForegroundWindow", w.HWND)
+    flush = n._bind(n.dwm, "DwmFlush", c.c_long)
+    title, hwnd = display_target
+    for mode in ("screen", "region", "window"):
+        region = (90, 90, 40, 20) if mode == "region" else None
+        b = Win32WindowBackend(title, capture_mode=mode, region=region,
+                               click_mode="disabled", display_mode="overlay")
+        with BridgeServer(b, port=0) as server:
+            frame = b.capture_image()
+            assert frame and frame.getpixel((10, 10)) == (255, 255, 255)
+            before = foreground()
+            b.display(Image.new("RGBA", frame.size, (0, 0, 255, 220)), 3000)
+            time.sleep(0.1)
+            flush()
+            layer = b._display.hwnd
+            assert n.visible(layer) and n.client_rect(layer) == b._area()
+            assert foreground() == before
+            assert n.hit(hwnd, 100, 100) == hwnd
+            assert n.covered(hwnd) and not n.covered(hwnd, layer)
+            assert b.capture_image().tobytes() == frame.tobytes()
+            b.display(None)
+            assert not n.visible(layer)
+            if mode == "screen":
+                _check_http_overlay(server, frame, layer)
+        assert b._display.hwnd is None
+
+
+@pytest.mark.skipif(sys.platform != "win32" or os.getenv("BRIDGE_TEST_WINDOWS") != "1",
+                    reason="requires opt-in interactive Windows desktop")
+def test_native_preview(display_target):
+    from win_screen_bridge import _win32 as n
+
+    n.enable_dpi()
+    foreground = n._bind(n.user, "GetForegroundWindow", w.HWND)
+    pixel = n._bind(n.gdi, "GetPixel", w.DWORD, w.HDC, c.c_int, c.c_int)
+    send = n._bind(n.user, "SendMessageW", c.c_ssize_t, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+    title, target = display_target
+
+    def wait_until(check):
+        end = time.monotonic() + 3
+        while not check():
+            assert time.monotonic() < end
+            time.sleep(0.01)
+
+    def sample(x, y):
+        dc = n._get_dc(preview)
+        try:
+            return pixel(dc, x, y)
+        finally:
+            n._release(preview, dc)
+
+    before = foreground()
+    b = Win32WindowBackend(title, display_mode="preview")
+    with closing(b):
+        preview = b._display.hwnd
+        assert n.visible(preview) and foreground() == before
+        _, _, width, height = n.client_rect(preview)
+        wait_until(lambda: sample(width//2, height//2) == 0xFFFFFF)
+        # Move preview above the target. Only the capture path can ignore it.
+        assert n._position(preview, -1, 60, 60, 440, 240, 0x10)
+        assert n._position(target, preview, 0, 0, 0, 0, 0x13)
+        wait_until(lambda: n.covered(target))
+        assert b.status()["reason"] == "target_covered"
+        frame = b.capture_image()
+        assert frame and frame.getpixel((50, 32)) == (255, 255, 255)
+        b.display(Image.new("RGBA", frame.size, (0, 0, 255, 255)))
+        px, py, width, height = n.client_rect(preview)
+        wait_until(lambda: sample(width//2, height//2) == 0xFF0000)
+        # WM_NCHITTEST should identify the draggable caption and client, without clicking.
+        assert send(preview, 0x84, 0, ((py - 14) << 16) | (px + 80)) == 2
+        assert send(preview, 0x84, 0, ((py + 20) << 16) | (px + 80)) == 1
+        assert n.hit(preview, px + width//2, py + height//2) == preview
+        assert sample(5, height//2) == 0  # letterbox
+        assert b.capture_image().tobytes() == frame.tobytes()
+        b.display(None)
+        wait_until(lambda: sample(width//2, height//2) == 0xFFFFFF)
+        assert n._post(preview, 0x10, 0, 0)
+        wait_until(lambda: not n.visible(preview))
+        b.display(Image.new("RGBA", frame.size, "red"))
+        wait_until(lambda: n.visible(preview) and sample(width//2, height//2) == 255)
+    assert b._display.hwnd is None
+    with closing(Win32WindowBackend(title, display_mode="preview", preview_base="blank",
+                                    capture_mode="region", region=(90, 90, 40, 20))) as b:
+        preview = b._display.hwnd
+        _, _, width, height = n.client_rect(preview)
+        b.display(Image.new("RGBA", (40, 20), (255, 0, 0, 128)))
+        wait_until(lambda: sample(width//2, height//2) == 128)
+        b.display(None)
+        wait_until(lambda: sample(width//2, height//2) == 0)

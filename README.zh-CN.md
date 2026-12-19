@@ -10,6 +10,7 @@
 |---|---|---|
 | 窗口监看、OCR | `screen` + `disabled` | 定时获取应用画面，识别文字或比对界面变化 |
 | 人工点击引导 | `--click-mode disabled --display-mode overlay` | 在原窗口上标出操作位置，由用户点击 |
+| 独立预览 | `--click-mode disabled --display-mode preview` | 在单独的窗口中查看高亮或调用方绘制的 PNG |
 | 固定区域采集 | `region` + `disabled` | 只读取仪表盘中的数值区或预览区 |
 | 桌面应用界面测试 | `screen` + `mouse` | 根据截图定位按钮，点击后检查界面变化 |
 | 原生控件交互 | `window` + `message` | 尝试向目标控件发送消息，验证应用兼容性 |
@@ -85,8 +86,10 @@ uv run win-screen-bridge serve --window "示例文档.txt" --click-mode mouse
 | `--click-mode mouse` | 用系统光标和 SendInput 点击，默认按住 35 毫秒。 |
 | `--click-mode message` | 向命中的窗口或子控件投递按下和释放消息，不移动光标。应用可能忽略消息或改变焦点。失败时不切换为系统点击。 |
 | `--click-mode disabled` | 禁止自动点击，仍可截图、查询和使用已开启的显示功能。 |
-| `--display-mode disabled` | 默认关闭显示，不创建叠层窗口。 |
+| `--display-mode disabled` | 默认关闭显示，不创建显示窗口。 |
 | `--display-mode overlay` | 在捕获区域上显示可穿透的提示层，与点击模式独立。 |
+| `--display-mode preview` | 打开可移动、可调整大小的只读预览窗口。 |
+| `--preview-base capture` / `blank` | 仅用于独立预览。可选实时截图（默认）或黑色空白画布。 |
 
 ### 固定区域与图片坐标
 
@@ -102,7 +105,7 @@ uv run win-screen-bridge serve --window "仪表盘" --capture-mode region --regi
 
 ## 高亮提示用户手动点击
 
-请同时指定以下两个模式。**只开启叠层时，默认点击模式仍为 `mouse`。** 透明叠层要求 Windows 10 版本 2004 或更新系统，并且能够将叠层排除在截图之外。初始化失败会拒绝启动。回放模式不提供叠层。
+请同时指定以下两个模式。**只开启显示时，默认点击模式仍为 `mouse`。** 透明叠层和独立预览均要求 Windows 10 版本 2004 或更新系统，并且能够将显示窗口排除在截图之外。初始化失败会拒绝启动。回放模式不提供这两种显示方式。
 
 ```powershell
 uv run win-screen-bridge serve --window "示例文档.txt" --click-mode disabled --display-mode overlay
@@ -139,6 +142,19 @@ Invoke-RestMethod "$base/display" -Method Delete
 
 `/frame` 排除提示层。遮挡检查只忽略当前实例自己的叠层窗口，其他窗口仍会触发原有保护。鼠标在目标区域外时也能显示提示，自动点击保护规则保持不变。
 
+## 独立预览窗口
+
+```powershell
+uv run win-screen-bridge serve --window "示例文档.txt" --click-mode disabled --display-mode preview
+```
+
+预览启动时不抢焦点，可以拖到原应用旁边或第二块屏幕上。直接复用上面的 JSON 和 PNG 请求即可。窗口会将底图和提示一起等比例缩放，坐标和 PNG 尺寸仍以原始截图为准。请在原应用里操作，预览窗口不会转发点击。
+
+- **实时截图**（默认 `--preview-base capture`）独立于 HTTP 请求，每秒最多刷新 8 次。等待可用画面时预览会变黑。`screen` 和 `region` 模式下，其他窗口遮挡目标会暂停捕获并清除提示。预览自身会从截图中排除，但它挡住原窗口时仍会阻止自动点击。`window` 模式沿用 PrintWindow 的取图行为。
+- **调用方绘制**（`--preview-base blank`）使用黑色画布，预览不在后台取帧。可以发送 JSON 图形，也可以上传调用方绘制的完整 PNG。画布尺寸仍由绑定的捕获区域决定。目标可以被遮挡，但必须保持可用。
+
+提示到期或调用 `DELETE /display` 后，窗口保留底图。关闭预览会隐藏窗口，下次成功提交时重新显示。最小化会暂停刷新并清除提示。捕获尺寸变化、目标丢失、区域失效或急停也会清除提示。按 Esc 或 F12 急停后，重启服务才能恢复预览。`/frame` 始终返回原始截图。
+
 ## 访问控制
 
 仅本机访问时建议保留回环地址。WSL2 镜像网络可先尝试该地址。非回环地址必须设置 Bearer 令牌，可用环境变量 `WIN_SCREEN_BRIDGE_TOKEN` 或 `--token`。本机也可启用同样的鉴权。启用后所有接口都需要 `Authorization: Bearer <令牌>`。
@@ -162,7 +178,7 @@ uv run win-screen-bridge serve --window "目标标题" --host 0.0.0.0 --port 187
 | `POST /display` | 替换图层。支持 `application/json`（最多 64 KiB）和 `image/png`（最多 16 MiB）。画布最多 3600 万像素。 |
 | `DELETE /display` | 清除提示，不带请求体。已经清空时重复调用也会成功。 |
 
-连接真实窗口时，`GET /status` 包含显示模式 `display_mode` 和当前显示状态 `display_visible`。显示请求成功返回 `200` 和 `{"ok":true}`。失败时检查 `reason`。数据无效或 PNG 尺寸不符返回 400，未开启显示返回 409，请求体过大返回 413，类型不支持返回 415。显示繁忙、急停、目标不可用或被遮挡返回 503。提示可能已失效时，先重新取帧再决定是否提交。
+连接真实窗口时，`GET /status` 包含显示模式 `display_mode`、预览底图 `preview_base`（非预览模式为 null）和 `display_visible`（是否正在显示调用方的图层，仅显示底图时为 false）。显示请求成功返回 `200` 和 `{"ok":true}`。失败时检查 `reason`。数据无效或 PNG 尺寸不符返回 400，未开启显示返回 409，请求体过大返回 413，类型不支持返回 415。显示繁忙、急停、目标不可用或遮挡导致无法取屏时返回 503。提示可能已失效时，先重新取帧再决定是否提交。
 
 ### 处理点击结果
 
@@ -207,11 +223,9 @@ uv run win-screen-bridge serve --replay .\frames
 uv run pytest -q
 ```
 
-测试中的输入调用使用模拟接口。如需验证实际 Windows 取图和叠层，可在运行测试前设置 `$env:BRIDGE_TEST_WINDOWS = "1"`，测试会短暂显示小色块和透明提示层，不发送真实点击。
+测试中的输入调用使用模拟接口。如需验证实际 Windows 取图和显示，可在运行测试前设置 `$env:BRIDGE_TEST_WINDOWS = "1"`，测试会短暂显示小色块、透明提示层和独立预览窗口，不发送真实点击。
 
 ## 路线图
-
-**独立预览窗口（计划中）。** 未来的 `--display-mode preview` 将复用 `/display` 接口，支持 JSON 提示和调用方自行绘制的 PNG。计划支持两种底图策略，既能在捕获画面上叠加标注，也能用空白画布展示调用方绘制的完整画面，并支持等比例缩放。当前仅提供 `disabled` 和 `overlay`。
 
 当前只支持单服务绑定单窗口。未来有多窗口需求时，可由一个服务维护已授权目标列表，按目标标识选择窗口，并集中管理系统鼠标互斥和急停。当前不建议同时启动多个可操作系统鼠标的实例。
 

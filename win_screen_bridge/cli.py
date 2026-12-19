@@ -75,6 +75,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     backend = None
     try:
         check_access(args.host, args.token)
+        if args.preview_base is not None and args.display_mode != "preview":
+            raise ValueError("--preview-base 仅用于 --display-mode preview")
         if args.replay is not None:
             if (args.region or args.capture_mode != "screen" or args.click_mode != "mouse"
                     or args.display_mode != "disabled"):
@@ -87,6 +89,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                 capture_mode=args.capture_mode,
                 click_mode=args.click_mode,
                 display_mode=args.display_mode,
+                preview_base=args.preview_base,
                 region=args.region,
             )
         server = BridgeServer(backend, host=args.host, port=args.port,
@@ -129,8 +132,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--region", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
                          help="固定屏幕区域，物理像素，须完整位于绑定窗口客户区内")
     p_serve.add_argument("--click-mode", choices=("mouse", "message", "disabled"), default="mouse")
-    p_serve.add_argument("--display-mode", choices=("disabled", "overlay"), default="disabled",
-                         help="透明提示层，默认关闭。仅人工点击时请同时指定 --click-mode disabled")
+    p_serve.add_argument("--display-mode", choices=("disabled", "overlay", "preview"), default="disabled",
+                         help="透明提示层或独立预览，默认关闭。仅人工点击时请同时指定 --click-mode disabled")
+    p_serve.add_argument("--preview-base", choices=("capture", "blank"),
+                         help="独立预览底图：实时截图（默认）或空白画布")
     p_serve.add_argument("--click-hold-ms", type=int, default=35, help="鼠标按下持续毫秒数（默认 35ms）")
     p_serve.add_argument("--replay", nargs="+", default=None, help="可选：以离线图片代替 Win32 窗口进行测试")
     p_serve.add_argument("--verbose", action="store_true", help="打印 HTTP 请求日志")
