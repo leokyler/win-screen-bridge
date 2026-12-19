@@ -33,9 +33,9 @@ def check_access(host: str, token: str) -> None:
     except ValueError:
         local = host.lower() == "localhost"
     if not local and not token:
-        raise ValueError("非本机监听必须设置 --token 或 WIN_SCREEN_BRIDGE_TOKEN")
+        raise ValueError("--token or WIN_SCREEN_BRIDGE_TOKEN is required when not listening on loopback")
     if token and (not token.isascii() or not token.isprintable() or " " in token):
-        raise ValueError("Token 必须为不含空格的可打印 ASCII 字符")
+        raise ValueError("Token must be printable ASCII without spaces")
 
 
 class _HTTPServer(ThreadingHTTPServer):
@@ -363,7 +363,7 @@ class BridgeServer:
         self._httpd = _HTTPServer((host, port), _Handler)
         if not token and not ip_address(self.server_address[0]).is_loopback:
             self._httpd.server_close()
-            raise ValueError("非本机监听必须提供令牌")
+            raise ValueError("A token is required when not listening on loopback")
 
     def _capture(self):
         # A hung PrintWindow must not stall status, clicks, or create a backlog.

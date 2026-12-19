@@ -60,30 +60,31 @@ class Win32WindowBackend:
                  preview_base: str | None = None,
                  region: tuple[int, int, int, int] | None = None) -> None:
         if sys.platform != "win32":
-            raise RuntimeError("仅支持 Windows，其他系统可用 --replay。")
+            raise RuntimeError("Windows only; use --replay on other systems.")
         if capture_mode not in ("screen", "window", "region") or click_mode not in ("mouse", "message", "disabled"):
-            raise ValueError("未知截图或点击模式")
+            raise ValueError("Unknown capture or click mode")
         if display_mode not in ("disabled", "overlay", "preview"):
-            raise ValueError("未知显示模式")
+            raise ValueError("Unknown display mode")
         if capture_indicator not in ("on", "off"):
-            raise ValueError("--capture-indicator 仅支持 on 或 off")
+            raise ValueError("--capture-indicator accepts only on or off")
         if preview_base is not None and (display_mode != "preview" or preview_base not in ("capture", "blank")):
-            raise ValueError("--preview-base 仅用于 preview 模式，支持 capture 或 blank")
+            raise ValueError("--preview-base is only for preview mode and accepts capture or blank")
         if (capture_mode == "region") != (region is not None):
-            raise ValueError("--capture-mode region 必须配合 --region X Y W H 使用")
+            raise ValueError("--capture-mode region requires --region X Y W H")
         if not 1 <= click_hold_ms <= 1000:
-            raise ValueError("click-hold-ms 应在 1 到 1000 之间")
+            raise ValueError("click-hold-ms must be between 1 and 1000")
         self.region = Area(*region) if region is not None else None
         if self.region and (self.region.width <= 0 or self.region.height <= 0):
-            raise ValueError("区域宽高必须为正数")
+            raise ValueError("Region width and height must be positive")
         self.title_substring = title_substring.strip()
         if not self.title_substring:
-            raise ValueError("窗口标题不能为空")
+            raise ValueError("Window title must not be empty")
         self.capture_mode, self.click_mode = capture_mode, click_mode
         self.click_hold_ms = click_hold_ms
         matches = [w for w in list_visible_windows() if self.title_substring in str(w["title"])]
         if len(matches) != 1:
-            raise RuntimeError(f"标题 {self.title_substring!r} 匹配了 {len(matches)} 个窗口，请指定唯一目标。")
+            raise RuntimeError(f"Title {self.title_substring!r} matched {len(matches)} windows; "
+                               "specify a unique target.")
         self.hwnd = int(matches[0]["hwnd"])
         self._owner = native.owner(self.hwnd)
         if not self._owner:
@@ -382,7 +383,8 @@ class _Overlay(_Display):
             return native.create_overlay()
         except (RuntimeError, OSError) as exc:
             if self.backend.display_mode == "disabled":
-                raise RuntimeError(f"无法初始化捕获框，可用 --capture-indicator off 关闭：{exc}") from exc
+                raise RuntimeError(f"Cannot initialize the capture indicator; "
+                                   f"use --capture-indicator off to disable it: {exc}") from exc
             raise
 
     def _show(self, area, layer):
