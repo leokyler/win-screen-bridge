@@ -32,7 +32,7 @@ class _ReplayImageBackend:
             else:
                 resolved.append(path)
         if not resolved or not all(p.is_file() for p in resolved):
-            raise ValueError("回放模式需要有效的图片文件或非空图片目录")
+            raise ValueError("Replay mode needs valid image files or a non-empty image directory")
         self.paths = resolved
         self._idx = 0
         self.emergency_stopped = False
@@ -63,7 +63,7 @@ class _ReplayImageBackend:
 def _cmd_windows(_args: argparse.Namespace) -> int:
     wins = list_visible_windows()
     if not wins:
-        print("未检测到可见窗口（或当前不在 Windows 环境）。")
+        print("No visible windows found (or not running on Windows).")
         return 0
     for w in wins:
         print(f"hwnd=0x{int(w['hwnd']):08x}  ({w['x']},{w['y']})  "
@@ -75,16 +75,23 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     backend = None
     try:
         check_access(args.host, args.token)
+        if args.preview_base is not None and args.display_mode != "preview":
+            raise ValueError("--preview-base requires --display-mode preview")
         if args.replay is not None:
-            if args.region or args.capture_mode != "screen" or args.click_mode != "mouse":
-                raise ValueError("--replay 独立运行，不能同时指定其他截图或点击模式")
+            if (args.region or args.capture_mode != "screen" or args.click_mode != "mouse"
+                    or args.display_mode != "disabled"):
+                raise ValueError("--replay runs standalone and cannot be combined with other "
+                                 "capture, click or display modes")
             backend = _ReplayImageBackend(args.replay)
         else:
             backend = Win32WindowBackend(
                 title_substring=args.window,
                 click_hold_ms=args.click_hold_ms,
                 capture_mode=args.capture_mode,
+                capture_indicator=args.capture_indicator,
                 click_mode=args.click_mode,
+                display_mode=args.display_mode,
+                preview_base=args.preview_base,
                 region=args.region,
             )
         server = BridgeServer(backend, host=args.host, port=args.port,
@@ -92,13 +99,16 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     except (RuntimeError, ValueError, OSError, OverflowError) as exc:
         if isinstance(backend, Win32WindowBackend):
             backend.close()
-        print(f"启动桥接服务失败: {exc}", file=sys.stderr)
+        print(f"Failed to start the bridge: {exc}", file=sys.stderr)
         return 2
     host, port = server.server_address
-    print(f"监听 http://{host}:{port} | 目标：{backend.describe()} | 鉴权：{'已开启' if args.token else '无'}")
+    print(f"Listening on http://{host}:{port} | target: {backend.describe()} | "
+          f"auth: {'on' if args.token else 'off'}")
     if args.replay is None:
-        print(f"截图 {args.capture_mode} | 点击 {args.click_mode} | ESC / F12 锁定急停，重启解除。")
-    print("Ctrl+C 停止服务。")
+        print(f"Capture {args.capture_mode} | indicator {args.capture_indicator} | "
+              f"click {args.click_mode} | display {args.display_mode} | "
+              f"ESC / F12 locks the emergency stop until restart.")
+    print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -111,25 +121,40 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="win-screen-bridge",
-        description="Windows 轻量窗口抓帧与鼠标点击 HTTP 桥接服务（供 Linux/WSL2 端连接）",
+        description="Lightweight HTTP bridge for Windows window capture and mouse clicks "
+                    "(for Linux/WSL2 clients)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("windows", help="列出当前 Windows 可见窗口标题与客户区尺寸")
+    sub.add_parser("windows", help="List visible Windows windows with their client-area size")
 
-    p_serve = sub.add_parser("serve", help="启动 HTTP 抓帧与点击桥接服务")
-    p_serve.add_argument("--window", default="线下聚会游戏", help="目标窗口标题关键字（默认 线下聚会游戏）")
-    p_serve.add_argument("--host", default="127.0.0.1", help="监听地址（WSL2 NAT 或局域网可用 0.0.0.0）")
-    p_serve.add_argument("--port", type=int, default=18765, help="监听端口（默认 18765）")
+    p_serve = sub.add_parser("serve", help="Start the HTTP capture and click bridge")
+    p_serve.add_argument("--window", default="线下聚会游戏",
+                         help="Target window title keyword (default: %(default)s)")
+    p_serve.add_argument("--host", default="127.0.0.1",
+                         help="Listen address (use 0.0.0.0 for WSL2 NAT or LAN)")
+    p_serve.add_argument("--port", type=int, default=18765, help="Listen port (default: %(default)s)")
     p_serve.add_argument("--token", default=os.environ.get("WIN_SCREEN_BRIDGE_TOKEN", ""),
-                         help="Bearer 令牌，非本机监听必填，也可由 WIN_SCREEN_BRIDGE_TOKEN 提供")
+                         help="Bearer token; required when not listening on loopback; "
+                              "also read from WIN_SCREEN_BRIDGE_TOKEN")
     p_serve.add_argument("--capture-mode", choices=("screen", "window", "region"), default="screen")
+    p_serve.add_argument("--capture-indicator", choices=("on", "off"), default="on",
+                         help="Outline the capture area (default: on). Gray means bound; "
+                              "green means a frame was captured in the last 2 seconds")
     p_serve.add_argument("--region", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
-                         help="固定屏幕区域，物理像素，须完整位于绑定窗口客户区内")
+                         help="Fixed screen region in physical pixels; must lie entirely "
+                              "inside the bound window's client area")
     p_serve.add_argument("--click-mode", choices=("mouse", "message", "disabled"), default="mouse")
-    p_serve.add_argument("--click-hold-ms", type=int, default=35, help="鼠标按下持续毫秒数（默认 35ms）")
-    p_serve.add_argument("--replay", nargs="+", default=None, help="可选：以离线图片代替 Win32 窗口进行测试")
-    p_serve.add_argument("--verbose", action="store_true", help="打印 HTTP 请求日志")
+    p_serve.add_argument("--display-mode", choices=("disabled", "overlay", "preview"), default="disabled",
+                         help="Click-through hint overlay or standalone preview (default: disabled). "
+                              "Add --click-mode disabled when the user clicks manually")
+    p_serve.add_argument("--preview-base", choices=("capture", "blank"),
+                         help="Preview background: live capture (default) or a blank canvas")
+    p_serve.add_argument("--click-hold-ms", type=int, default=35,
+                         help="Mouse button hold time in milliseconds (default: %(default)s)")
+    p_serve.add_argument("--replay", nargs="+", default=None,
+                         help="Optional: use offline images instead of a Win32 window for testing")
+    p_serve.add_argument("--verbose", action="store_true", help="Print HTTP request logs")
 
     return parser
 
