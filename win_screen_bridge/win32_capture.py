@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
+from concurrent.futures import Future
 from functools import partial
+from queue import Empty, Full, Queue
 from typing import NamedTuple, Protocol
 
 from PIL import Image
+
+from .display import DEFAULT_TTL
 
 if sys.platform == "win32":
     from . import _win32 as native
@@ -50,11 +55,14 @@ class Win32WindowBackend:
 
     def __init__(self, title_substring: str = "线下聚会游戏", click_hold_ms: int = 35,
                  *, capture_mode: str = "screen", click_mode: str = "mouse",
+                 display_mode: str = "disabled",
                  region: tuple[int, int, int, int] | None = None) -> None:
         if sys.platform != "win32":
             raise RuntimeError("仅支持 Windows，其他系统可用 --replay。")
         if capture_mode not in ("screen", "window", "region") or click_mode not in ("mouse", "message", "disabled"):
             raise ValueError("未知截图或点击模式")
+        if display_mode not in ("disabled", "overlay"):
+            raise ValueError("未知显示模式")
         if (capture_mode == "region") != (region is not None):
             raise ValueError("--capture-mode region 必须配合 --region X Y W H 使用")
         if not 1 <= click_hold_ms <= 1000:
@@ -79,6 +87,8 @@ class Win32WindowBackend:
         self._stop = threading.Event()
         self._closed = threading.Event()
         self._input_lock = threading.Lock()
+        self.display_mode = display_mode
+        self._overlay = _Overlay(self) if display_mode == "overlay" else None
         self._watcher = threading.Thread(target=self._watch_keys, name="bridge-stop", daemon=True)
         self._watcher.start()
 
@@ -98,6 +108,8 @@ class Win32WindowBackend:
     def close(self) -> None:
         self._stop.set()
         self._closed.set()
+        if self._overlay:
+            self._overlay.close()
         self._watcher.join(timeout=1)
         # Allow a pending button-up to complete before the process exits.
         with self._input_lock:
@@ -116,10 +128,13 @@ class Win32WindowBackend:
             raise TargetUnavailable("region_outside_target")
         return self.region or client
 
+    def _covered(self) -> bool:
+        return native.covered(self.hwnd, self._overlay.hwnd if self._overlay else None)
+
     def _guard(self, area: Area) -> str | None:
         if self.click_mode == "disabled":
             return "click_disabled"
-        if native.covered(self.hwnd):
+        if self._covered():
             return "target_covered"
         cursor = native.cursor()
         if not cursor or not area.contains(*cursor):
@@ -140,16 +155,30 @@ class Win32WindowBackend:
             reason = "emergency_stopped"
         return dict(target_available=available, area=area._asdict() if area else None,
                     capture_mode=self.capture_mode,
+                    display_mode=self.display_mode,
+                    display_visible=bool(self._overlay and self._overlay.visible.is_set()),
                     click_mode=self.click_mode, click_allowed=reason is None, reason=reason)
+
+    def display_size(self) -> tuple[int, int]:
+        if not self._overlay:
+            raise TargetUnavailable("display_disabled")
+        if self.is_emergency_stop_pressed():
+            raise TargetUnavailable("emergency_stopped")
+        return self._area()[2:]
+
+    def display(self, layer: Image.Image | None, ttl_ms: int = DEFAULT_TTL) -> None:
+        if not self._overlay:
+            raise TargetUnavailable("display_disabled")
+        self._overlay.update(layer, ttl_ms)
 
     def capture_image(self) -> Image.Image | None:
         area = self._area()
         window = self.capture_mode == "window"
-        if not window and native.covered(self.hwnd):
+        if not window and self._covered():
             return None
         img = native.capture(self.hwnd, area, window)
         # Do not publish a desktop crop if the window moved or became obscured.
-        if self._area() != area or (not window and native.covered(self.hwnd)):
+        if self._area() != area or (not window and self._covered()):
             return None
         return img
 
@@ -210,3 +239,116 @@ class Win32WindowBackend:
 
     def describe(self) -> str:
         return f"win32:hwnd=0x{self.hwnd:x} ({self.title_substring})"
+
+
+class _Overlay:
+    """Own the HWND on one thread. Poll geometry and expiration even without requests."""
+
+    def __init__(self, backend: Win32WindowBackend) -> None:
+        self.backend = backend
+        self.hwnd = None
+        self.visible = threading.Event()
+        self._ready = Future()
+        self._commands = Queue(maxsize=1)
+        self._area: Area | None = None
+        self._deadline = 0.0
+        self._thread = threading.Thread(target=self._run, daemon=True, name="bridge-display")
+        self._thread.start()
+        try:
+            self._ready.result(timeout=3)
+        except Exception:
+            backend._closed.set()
+            raise
+
+    def close(self) -> None:
+        self._thread.join(timeout=2)
+
+    def update(self, layer: Image.Image | None, ttl_ms: int) -> None:
+        if not self._thread.is_alive() or self.backend._closed.is_set():
+            raise TargetUnavailable("display_unavailable")
+        data = None
+        if layer is not None:
+            if layer.size != self.backend.display_size() or not 1 <= ttl_ms <= 60000:
+                raise TargetUnavailable("target_changed")
+            data = layer.size, layer.convert("RGBa").tobytes("raw", "BGRa")
+        result = Future()
+        try:
+            self._commands.put_nowait((data, ttl_ms, result))
+        except Full:
+            raise TargetUnavailable("display_busy") from None
+        try:
+            result.result(timeout=3)
+        except TimeoutError:
+            result.cancel()
+            raise TargetUnavailable("display_timeout") from None
+
+    def _clear(self) -> None:
+        native.hide_overlay(self.hwnd)
+        self.visible.clear()
+        self._area = None
+
+    def _target(self, size) -> Area:
+        if self.backend.is_emergency_stop_pressed():
+            raise TargetUnavailable("emergency_stopped")
+        area = self.backend._area()
+        if area[2:] != size:
+            raise TargetUnavailable("target_changed")
+        if self.backend._covered():
+            raise TargetUnavailable("target_covered")
+        return area
+
+    def _run(self) -> None:
+        try:
+            self.hwnd = native.create_overlay()
+        except Exception as exc:
+            self._ready.set_exception(exc)
+            return
+        self._ready.set_result(None)
+        try:
+            self._loop()
+        finally:
+            self.visible.clear()
+            native.destroy_overlay(self.hwnd)
+            self.hwnd = None
+
+    def _refresh(self) -> None:
+        if self._area is None:
+            return
+        try:
+            if time.monotonic() >= self._deadline:
+                self._clear()
+                return
+            current = self._target(self._area[2:])
+            if current != self._area:
+                native.move_overlay(self.hwnd, current.x, current.y)
+                self._area = current
+        except (TargetUnavailable, OSError):
+            self._clear()
+
+    def _loop(self) -> None:
+        while not self.backend._closed.is_set():
+            native.pump_overlay()
+            try:
+                data, ttl, result = self._commands.get(timeout=0.03)
+            except Empty:
+                self._refresh()
+                continue
+            if not result.set_running_or_notify_cancel():
+                continue
+            try:
+                if data is None:
+                    self._clear()
+                else:
+                    area = self._target(data[0])
+                    native.paint_overlay(self.hwnd, area.x, area.y, *data)
+                    self._area = area
+                    self._deadline = time.monotonic() + ttl / 1000
+                    self.visible.set()
+            except Exception as exc:
+                self._clear()
+                result.set_exception(exc)
+            else:
+                result.set_result(None)
+            finally:
+                # Do not keep the previous full-size bitmap between requests.
+                data = None

@@ -10,12 +10,21 @@ import json
 from queue import Empty, Queue
 import socket
 import threading
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .display import BODY_LIMITS, decode_layer
 from .win32_capture import CaptureBackend, TargetUnavailable, list_visible_windows
 
 __version__ = "0.2.0"
+
+
+class _RequestError(Exception):
+    def __init__(self, code: int, reason: str) -> None:
+        self.code = code
+        self.reason = reason
+        super().__init__(reason)
 
 
 def check_access(host: str, token: str) -> None:
@@ -70,6 +79,7 @@ class BridgeServer:
         self.token = token
         self.quiet = quiet
         self._click_lock = threading.Lock()
+        self._display_lock = threading.Lock()
         self._frame_lock = threading.Lock()
         self._closing = threading.Event()
         self.frame_timeout = 3.0
@@ -117,14 +127,22 @@ class BridgeServer:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-                if code >= 400 and self.command == "POST" and self.close_connection:
+                if code >= 400 and self.command in ("POST", "DELETE") and self.close_connection:
                     # Windows may reset a socket closed with unread request data.
                     # Finish the response first, then discard a bounded amount of
                     # in-flight data without parsing it as a second request.
                     try:
                         self.connection.shutdown(socket.SHUT_WR)
-                        self.connection.settimeout(0.25)
-                        self.connection.recv(65536)
+                        # A rejected upload can span many packets. One recv
+                        # may leave data pending and reset the socket on Windows.
+                        deadline = time.monotonic() + 0.25
+                        remaining = BODY_LIMITS["image/png"] + 65536
+                        while remaining and (timeout := deadline - time.monotonic()) > 0:
+                            self.connection.settimeout(timeout)
+                            chunk = self.connection.recv(min(remaining, 65536))
+                            if not chunk:
+                                break
+                            remaining -= len(chunk)
                     except OSError:
                         pass
 
@@ -216,6 +234,66 @@ class BridgeServer:
 
                 self._send_json(404, {"error": "not_found"})
 
+            def _read_body(self, limit: int, was_closing: bool) -> bytes:
+                lengths = self.headers.get_all("Content-Length", [])
+                if ("Transfer-Encoding" in self.headers or len(lengths) != 1
+                        or not lengths[0].isascii() or not lengths[0].isdecimal()):
+                    raise _RequestError(400, "invalid_content_length")
+                if len(lengths[0]) > 10 or int(lengths[0]) > limit:
+                    raise _RequestError(413, "payload_too_large")
+                length = int(lengths[0])
+                raw = self.rfile.read(length)
+                self.close_connection = was_closing or len(raw) != length
+                if len(raw) != length:
+                    raise _RequestError(400, "incomplete_body")
+                return raw
+
+            def do_DELETE(self) -> None:  # noqa: N802
+                self.close_connection = True
+                if not self._authorized():
+                    return
+                if urlparse(self.path).path != "/display":
+                    self._send_json(404, {"error": "not_found"})
+                    return
+                if "Transfer-Encoding" in self.headers or self.headers.get_all("Content-Length", []) not in ([], ["0"]):
+                    self._send_json(400, {"error": "unexpected_body"})
+                    return
+                self._display("", True)
+
+            def _update_display(self, query: str, was_closing: bool) -> None:
+                backend = parent.backend
+                if getattr(backend, "display_mode", "disabled") == "disabled":
+                    raise _RequestError(409, "display_disabled")
+                if not parent._display_lock.acquire(blocking=False):
+                    raise _RequestError(503, "display_busy")
+                try:
+                    if self.command == "DELETE":
+                        backend.display(None)
+                        return
+                    content_type = self.headers.get_content_type()
+                    if content_type not in BODY_LIMITS:
+                        raise _RequestError(415, "expected_json_or_png")
+                    raw = self._read_body(BODY_LIMITS[content_type], was_closing)
+                    layer, ttl = decode_layer(raw, content_type, query, backend.display_size())
+                    backend.display(layer, ttl)
+                finally:
+                    # A response may trigger a new request while we drain an invalid upload.
+                    parent._display_lock.release()
+
+            def _display(self, query: str, was_closing: bool) -> None:
+                try:
+                    self._update_display(query, was_closing)
+                except _RequestError as exc:
+                    self._send_json(exc.code, {"error": exc.reason})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except TargetUnavailable as exc:
+                    self._send_json(503, {"error": str(exc)})
+                except Exception:
+                    self._send_json(500, {"error": "display_failed"})
+                else:
+                    self._send_json(200, {"ok": True})
+
             def do_POST(self) -> None:  # noqa: N802
                 # Do not reinterpret a rejected body as the next request.
                 was_closing = self.close_connection
@@ -223,27 +301,21 @@ class BridgeServer:
                 if not self._authorized():
                     return
                 parsed = urlparse(self.path)
+                if parsed.path == "/display":
+                    self._display(parsed.query, was_closing)
+                    return
                 if parsed.path != "/click":
                     self._send_json(404, {"error": "not_found"})
                     return
-
                 if self.headers.get_content_type() != "application/json":
                     self._send_json(415, {"error": "expected_json"})
                     return
-                lengths = self.headers.get_all("Content-Length", [])
-                if ("Transfer-Encoding" in self.headers or len(lengths) != 1
-                        or not lengths[0].isascii() or not lengths[0].isdecimal()):
-                    self._send_json(400, {"error": "invalid_content_length"})
-                    return
-                if len(lengths[0]) > 5 or int(lengths[0]) > 4096:
-                    self._send_json(413, {"error": "payload_too_large"})
-                    return
-                length = int(lengths[0])
-                raw = self.rfile.read(length)
-                self.close_connection = was_closing or len(raw) != length
                 try:
-                    if len(raw) != length:
-                        raise ValueError
+                    raw = self._read_body(4096, was_closing)
+                except _RequestError as exc:
+                    self._send_json(exc.code, {"error": exc.reason})
+                    return
+                try:
                     body = json.loads(raw.decode("utf-8"))
                     x, y = body["x"], body["y"]
                     label = body.get("label", "")

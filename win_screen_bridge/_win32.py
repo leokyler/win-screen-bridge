@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ctypes as c
 from ctypes import wintypes as w
+from contextlib import contextmanager
+import sys
 from typing import NamedTuple
 
 from PIL import Image
@@ -119,7 +121,7 @@ def _frame(hwnd: int) -> w.RECT | None:
     return None
 
 
-def covered(hwnd: int) -> bool:
+def covered(hwnd: int, ignore: int | None = None) -> bool:
     """Conservative rectangle intersection across windows higher in Z order."""
     target = _frame(hwnd)
     if target is None:
@@ -130,7 +132,7 @@ def covered(hwnd: int) -> bool:
             return True
         seen.add(other)
         hwnd = other
-        if not visible(other):
+        if other == ignore or not visible(other):
             continue
         r = _frame(other)
         if r is None:
@@ -186,36 +188,25 @@ class _Header(c.Structure):
                 ("used", D), ("important", D)]
 
 
-def capture(hwnd: int, area: tuple[int, int, int, int], window: bool) -> Image.Image | None:
-    x, y, width, height = area
-    if width * height > 36_000_000:
-        raise ValueError("capture too large")
-    source = hwnd if window else None
+@contextmanager
+def _bitmap(source, width, height):
     dc = _get_dc(source)
     if not dc:
-        return None
+        raise c.WinError(c.get_last_error())
     mem = bmp = old = None
     try:
         mem = _mem_dc(dc)
         if not mem:
-            return None
+            raise c.WinError(c.get_last_error())
         info = _Header(c.sizeof(_Header), width, -height, 1, 32)
         bits = PTR()
         bmp = _dib(dc, c.byref(info), 0, c.byref(bits), None, 0)
         if not bmp or not bits:
-            return None
+            raise c.WinError(c.get_last_error())
         old = _select(mem, bmp)
         if not old:
-            return None
-        if window:
-            # PW_CLIENTONLY | PW_RENDERFULLCONTENT. Never mix in the title bar.
-            ok = _print(hwnd, mem, 3) or _print(hwnd, mem, 1)
-        else:
-            ok = _blit(mem, 0, 0, width, height, dc, x, y, 0x00CC0020)
-        if not ok or not _flush():
-            return None
-        raw = c.string_at(bits, width * height * 4)
-        return Image.frombytes("RGB", (width, height), raw, "raw", "BGRX")
+            raise c.WinError(c.get_last_error())
+        yield dc, mem, bits
     finally:
         if old:
             _select(mem, old)
@@ -224,3 +215,76 @@ def capture(hwnd: int, area: tuple[int, int, int, int], window: bool) -> Image.I
         if mem:
             _delete_dc(mem)
         _release(source, dc)
+
+
+def capture(hwnd: int, area: tuple[int, int, int, int], window: bool) -> Image.Image | None:
+    x, y, width, height = area
+    if width * height > 36_000_000:
+        raise ValueError("capture too large")
+    try:
+        with _bitmap(hwnd if window else None, width, height) as (dc, mem, bits):
+            if window:
+                # PW_CLIENTONLY | PW_RENDERFULLCONTENT. Never mix in the title bar.
+                ok = _print(hwnd, mem, 3) or _print(hwnd, mem, 1)
+            else:
+                ok = _blit(mem, 0, 0, width, height, dc, x, y, 0x00CC0020)
+            if not ok or not _flush():
+                return None
+            raw = c.string_at(bits, width * height * 4)
+            return Image.frombytes("RGB", (width, height), raw, "raw", "BGRX")
+    except OSError:
+        return None
+
+
+_create = _bind(user, "CreateWindowExW", H, D, w.LPCWSTR, w.LPCWSTR, D, I, I, I, I,
+                H, w.HMENU, w.HINSTANCE, PTR)
+_affinity = _bind(user, "SetWindowDisplayAffinity", B, H, D)
+_layer = _bind(user, "UpdateLayeredWindow", B, H, DC, POINTP, c.POINTER(w.SIZE),
+               DC, POINTP, D, PTR, D)
+_position = _bind(user, "SetWindowPos", B, H, H, I, I, I, I, U)
+_show = _bind(user, "ShowWindow", B, H, I)
+_peek = _bind(user, "PeekMessageW", B, PTR, H, U, U, U)
+_dispatch = _bind(user, "DispatchMessageW", c.c_ssize_t, PTR)
+destroy_overlay = _bind(user, "DestroyWindow", B, H)
+
+
+def create_overlay() -> int:
+    if sys.getwindowsversion().build < 19041:
+        raise RuntimeError("Overlay requires Windows 10 version 2004 or later")
+    # WS_EX_LAYERED | TRANSPARENT | NOACTIVATE | TOOLWINDOW | TOPMOST, WS_POPUP
+    hwnd = _create(0x080800A8, "STATIC", "", 0x80000000, 0, 0, 1, 1, None, None, None, None)
+    if not hwnd:
+        raise c.WinError(c.get_last_error())
+    if not _affinity(hwnd, 0x11):  # WDA_EXCLUDEFROMCAPTURE, before first show
+        error = c.WinError(c.get_last_error())
+        destroy_overlay(hwnd)
+        raise error
+    return hwnd
+
+
+def pump_overlay() -> None:
+    msg = w.MSG()
+    while _peek(c.byref(msg), None, 0, 0, 1):  # PM_REMOVE
+        _dispatch(c.byref(msg))
+
+
+def paint_overlay(hwnd: int, x: int, y: int, size: tuple[int, int], pixels: bytes) -> None:
+    # AC_SRC_OVER, constant alpha 255, AC_SRC_ALPHA. Pixels are premultiplied BGRA.
+    if len(pixels) != size[0] * size[1] * 4:
+        raise ValueError("invalid_display")
+    blend = (c.c_ubyte * 4)(0, 0, 255, 1)
+    with _bitmap(None, *size) as (dc, mem, bits):
+        c.memmove(bits, pixels, len(pixels))
+        if not _layer(hwnd, dc, w.POINT(x, y), w.SIZE(*size), mem, w.POINT(), 0,
+                      c.byref(blend), 2):  # ULW_ALPHA
+            raise c.WinError(c.get_last_error())
+    _show(hwnd, 4)  # SW_SHOWNOACTIVATE
+
+
+def move_overlay(hwnd: int, x: int, y: int) -> None:
+    if not _position(hwnd, None, x, y, 0, 0, 0x15):  # NOSIZE | NOZORDER | NOACTIVATE
+        raise c.WinError(c.get_last_error())
+
+
+def hide_overlay(hwnd: int) -> None:
+    _show(hwnd, 0)

@@ -1,7 +1,9 @@
 """Exercise the real policy with all desktop input replaced by a mock."""
 import http.client
+from io import BytesIO
 import json
 import threading
+import time
 from unittest.mock import Mock, call
 
 from PIL import Image
@@ -273,3 +275,148 @@ def test_replay_does_not_use_desktop(desktop, tmp_path):
         assert request(s, "/click", {"x": 1, "y": 2})[1]["ok"]
     api.windows.assert_not_called()
     api.mouse.assert_not_called()
+
+
+def display_request(server, data=None, content_type="application/json", query="", token=""):
+    conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+    try:
+        headers = {"Content-Type": content_type, "Authorization": f"Bearer {token}"}
+        if isinstance(data, dict):
+            data = json.dumps(data)
+        conn.request("DELETE" if data is None else "POST", "/display" + query, data, headers)
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        conn.close()
+
+
+def wait_for(predicate):
+    end = time.monotonic() + 2
+    while not predicate():
+        assert time.monotonic() < end
+        time.sleep(0.01)
+
+
+def test_display_default_replay_and_auth(desktop, tmp_path):
+    api, make = desktop
+    assert build_parser().parse_args(["serve"]).display_mode == "disabled"
+    assert main(["serve", "--replay", str(tmp_path), "--display-mode", "overlay"]) == 2
+    with BridgeServer(make(), port=0) as server:
+        assert display_request(server, {"x": 1, "y": 2})[1]["reason"] == "display_disabled"
+        assert display_request(server)[0] == 409
+        assert request(server, "/status")[1]["display_visible"] is False
+    api.create_overlay.assert_not_called()
+    with BridgeServer(make(display_mode="overlay"), port=0, token="secret") as server:
+        for body in ({"x": 1, "y": 2}, None):
+            assert display_request(server, body)[0] == 401
+            assert display_request(server, body, token="secret")[0] == 200
+    api.destroy_overlay.assert_called_once()
+
+
+def test_display_replaces_layer_without_input(desktop):
+    api, make = desktop
+    backend = make(click_mode="disabled", display_mode="overlay")
+    with BridgeServer(backend, port=0) as server:
+        assert display_request(server, {"x": 30, "y": 20}) == (200, {"ok": True})
+        status = request(server, "/status")[1]
+        assert status["display_visible"] and status["display_mode"] == "overlay"
+        assert not status["click_allowed"] and status["reason"] == "click_disabled"
+        hwnd, x, y, size, data = api.paint_overlay.call_args.args
+        assert (hwnd, x, y, size) == (api.create_overlay.return_value, -100, 20, (120, 80))
+        assert data[4*(20*120+14):][:4] == bytes([136, 255, 0, 255])
+        assert data[4*(20*120+30):][:4] == bytes(4)
+        png = BytesIO()
+        Image.new("RGBA", size, (100, 200, 0, 128)).save(png, "PNG")
+        assert display_request(server, png.getvalue(), "image/png", "?ttl_ms=5000")[0] == 200
+        assert api.paint_overlay.call_args.args[-1] == bytes([0, 100, 50, 128]) * (120*80)
+        assert backend.capture_image() is not None
+        api.covered.assert_called_with(42, hwnd)
+        assert display_request(server)[0] == display_request(server)[0] == 200
+        assert not backend.status()["display_visible"]
+        api.move.assert_not_called()
+        api.mouse.assert_not_called()
+        api.post.assert_not_called()
+
+
+def test_display_validates_payload_before_replacing(desktop):
+    api, make = desktop
+    backend = make(display_mode="overlay")
+    rect = dict(type="rect", x=100, y=60, width=20, height=20, color="#FF000088", stroke=2)
+    with BridgeServer(backend, port=0) as server:
+        assert display_request(server, {"shapes": [rect]})[0] == 200
+        assert api.paint_overlay.call_args.args[-1][-4:] == bytes([0, 0, 136, 136])
+        for bad in (dict(width=21), dict(x=-1), dict(stroke=True), dict(type="unknown"),
+                    dict(color="bad"), dict(height=0), dict(y=1.5)):
+            assert display_request(server, {"shapes": [rect | bad]})[0] == 400
+        for bad in ({"shapes": []}, {"shapes": [rect]*129}, {"x": True, "y": 1},
+                    {"x": 120, "y": 1}, {"x": 1, "y": 2, "ttl_ms": 0}):
+            assert display_request(server, bad)[0] == 400
+        buf = BytesIO()
+        Image.new("RGBA", (121, 80)).save(buf, "PNG")
+        assert display_request(server, buf.getvalue(), "image/png")[0] == 400
+        assert display_request(server, b"bad", "image/png")[0] == 400
+        for query in ("?ttl_ms=60001", "?ttl_ms=-1", "?ttl_ms=", "?ttl_ms=1&ttl_ms=2"):
+            assert display_request(server, {"x": 1, "y": 2}, query=query)[0] == 400
+        # A rejected multi-packet upload must not reset the connection or
+        # keep the display lock through the next request.
+        for _ in range(10):
+            assert display_request(server, b"x" * 65537)[0] == 413
+            assert display_request(server, b"bad", "image/jpeg")[0] == 415
+        with server._display_lock:
+            assert display_request(server)[1]["reason"] == "display_busy"
+        assert backend.status()["display_visible"]
+        api.paint_overlay.assert_called_once()
+
+
+def test_display_follow_expire_cover_stop(desktop):
+    api, make = desktop
+    api.create_overlay.return_value = 99
+    b = make(display_mode="overlay")
+    layer = Image.new("RGBA", (120, 80))
+    b.display(layer, 100)
+    wait_for(lambda: not b.status()["display_visible"])
+    b.display(layer, 5000)
+    api.client_rect.return_value = (20, 30, 120, 80)
+    wait_for(lambda: api.move_overlay.called)
+    api.move_overlay.assert_called_with(99, 20, 30)
+    api.client_rect.return_value = (20, 30, 121, 80)
+    wait_for(lambda: not b.status()["display_visible"])
+    api.client_rect.return_value = (-100, 20, 120, 80)
+    b.display(layer, 5000)
+    api.covered.return_value = True
+    wait_for(lambda: not b.status()["display_visible"])
+    assert not b.click(2, 2)
+    assert b.capture_image() is None
+    with BridgeServer(b, port=0) as server:
+        body = {"x": 20, "y": 30}
+        assert display_request(server, body)[1]["reason"] == "target_covered"
+        api.covered.return_value = False
+        assert not b.status()["display_visible"]
+        assert display_request(server, body)[0] == 200
+        api.stop_pressed.return_value = True
+        wait_for(lambda: not b.status()["display_visible"])
+        api.stop_pressed.return_value = False
+        assert display_request(server, body)[1]["reason"] == "emergency_stopped"
+        assert display_request(server)[0] == 200
+
+
+def test_overlay_fixed_region_and_lost_target(desktop):
+    api, make = desktop
+    b = make(display_mode="overlay", capture_mode="region", region=(-80, 40, 30, 20))
+    b.display(Image.new("RGBA", (30, 20)), 5000)
+    assert api.paint_overlay.call_args.args[1:4] == (-80, 40, (30, 20))
+    api.client_rect.return_value = (-90, 25, 120, 80)
+    time.sleep(0.08)
+    assert b.status()["display_visible"]
+    api.move_overlay.assert_not_called()
+    api.owner.return_value = None
+    wait_for(lambda: not b.status()["display_visible"])
+    api.hide_overlay.assert_called_once()
+
+
+def test_overlay_startup_failure_does_not_fall_back(desktop):
+    api, make = desktop
+    api.create_overlay.side_effect = OSError("affinity")
+    with pytest.raises(OSError, match="affinity"):
+        make(display_mode="overlay")
+    api.paint_overlay.assert_not_called()

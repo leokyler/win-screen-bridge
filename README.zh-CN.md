@@ -2,19 +2,20 @@
 
 [English](README.md) | **简体中文**
 
-通过 HTTP 读取 Windows 应用窗口的画面，并按图像坐标发送鼠标点击。服务运行在 Windows 交互式桌面上，调用程序可以运行在同一台电脑、WSL2 或其他受信任的主机上。
+通过 HTTP 读取 Windows 应用窗口的画面，按图像坐标高亮提示用户手动点击，或发送鼠标点击。服务运行在 Windows 交互式桌面上，调用程序可以运行在同一台电脑、WSL2 或其他受信任的主机上。
 
 **一个实例绑定一个窗口。** 服务负责定位窗口、截图、校验点击条件和发送输入。调用方负责识别画面、决定下一步操作，并通过新截图确认结果。接入不同应用时，只需要指定窗口和工作模式，业务逻辑保留在调用方。
 
 | 使用场景 | 推荐配置 | 调用方可以做什么 |
 |---|---|---|
 | 窗口监看、OCR | `screen` + `disabled` | 定时获取应用画面，识别文字或比对界面变化 |
+| 人工点击引导 | `--click-mode disabled --display-mode overlay` | 在原窗口上标出操作位置，由用户点击 |
 | 固定区域采集 | `region` + `disabled` | 只读取仪表盘中的数值区或预览区 |
 | 桌面应用界面测试 | `screen` + `mouse` | 根据截图定位按钮，点击后检查界面变化 |
 | 原生控件交互 | `window` + `message` | 尝试向目标控件发送消息，验证应用兼容性 |
 | 调用方离线调试 | `--replay` | 用已有图片复现识别流程，不操作真实桌面 |
 
-当前版本 0.2.0 支持按请求返回单帧图片以及左键、右键单击。连续观察画面时，由调用方按需请求下一帧。
+服务支持按请求返回单帧图片以及左键、右键单击。连续观察画面时，由调用方按需请求下一帧。
 
 ## 快速开始
 
@@ -83,7 +84,9 @@ uv run win-screen-bridge serve --window "示例文档.txt" --click-mode mouse
 | `--capture-mode region --region X Y W H` | 从屏幕读取固定矩形，使用物理像素，可有负坐标。窗口移动时矩形不跟随。 |
 | `--click-mode mouse` | 用系统光标和 SendInput 点击，默认按住 35 毫秒。 |
 | `--click-mode message` | 向命中的窗口或子控件投递按下和释放消息，不移动光标。应用可能忽略消息或改变焦点。失败时不切换为系统点击。 |
-| `--click-mode disabled` | 仅提供截图和查询。 |
+| `--click-mode disabled` | 禁止自动点击，仍可截图、查询和使用已开启的显示功能。 |
+| `--display-mode disabled` | 默认关闭显示，不创建叠层窗口。 |
+| `--display-mode overlay` | 在捕获区域上显示可穿透的提示层，与点击模式独立。 |
 
 ### 固定区域与图片坐标
 
@@ -96,6 +99,45 @@ uv run win-screen-bridge serve --window "仪表盘" --capture-mode region --regi
 区域必须在启动时和使用时都完整位于绑定窗口客户区内。窗口移开后，即使有其他应用占据原位置，也不再截取或操作该区域。
 
 **启动参数 `--region` 使用屏幕坐标，接口 `/click` 使用原始截图内的坐标。** 上例中图片的 (0, 0) 对应屏幕 (1100, 160)。若启用点击，要操作屏幕 (1142, 230)，应提交 `{"x": 42, "y": 70}`。如果识别前缩放了图片，提交前需将坐标换算回原图尺寸。
+
+## 高亮提示用户手动点击
+
+请同时指定以下两个模式。**只开启叠层时，默认点击模式仍为 `mouse`。** 透明叠层要求 Windows 10 版本 2004 或更新系统，并且能够将叠层排除在截图之外。初始化失败会拒绝启动。回放模式不提供叠层。
+
+```powershell
+uv run win-screen-bridge serve --window "示例文档.txt" --click-mode disabled --display-mode overlay
+```
+
+在另一个终端发送坐标，默认高亮 3 秒。坐标与 `/click` 一致，使用原始截图内的像素。用户直接在原应用上操作，即使点击有颜色的部分，鼠标也能穿透。提示层不抢焦点、不移动鼠标，也不回报用户是否点击。
+
+```powershell
+$base = "http://127.0.0.1:18765"
+Invoke-RestMethod "$base/display" -Method Post -ContentType "application/json" -Body '{"x":42,"y":70}'
+```
+
+需要同时提示多个位置时，可提交含 1 到 128 个图形的 JSON。`point` 以 (x, y) 为中心画 33 × 33 像素的方框，靠近边缘时限制在图内。`rect` 以 (x, y) 为左上角，整个矩形必须位于图内。坐标、宽高和线宽均使用整数像素，线宽为 1 到 32，默认 3。颜色支持 `#RRGGBB` 和 `#RRGGBBAA`，默认 `#00FF88`。
+
+```json
+{
+  "ttl_ms": 5000,
+  "shapes": [
+    {"type": "rect", "x": 120, "y": 240, "width": 80, "height": 50, "color": "#FFAA00", "stroke": 3},
+    {"type": "point", "x": 42, "y": 70}
+  ]
+}
+```
+
+需要自定义图形时，调用方可以在透明画布上绘制箭头、文字、局部遮罩等，上传一张与当前截图宽高完全一致的静态 PNG。不透明像素会遮住下方界面，鼠标仍然会穿透。请只允许受信任的调用方使用显示功能。
+
+```powershell
+curl.exe -f -H "Content-Type: image/png" --data-binary "@overlay.png" "$base/display?ttl_ms=5000"
+# 用户操作完成后，可以提前清除提示。
+Invoke-RestMethod "$base/display" -Method Delete
+```
+
+每次成功提交都会替换整个图层。`ttl_ms` 可在查询参数或 JSON 正文中指定一次，范围 1 到 60000 毫秒，默认 3000。`screen` 和 `window` 模式下提示跟随客户区移动，`region` 模式保持固定屏幕坐标。到期、捕获尺寸变化、窗口丢失或被遮挡、区域失效、急停和服务退出都会清除提示。清除后需重新提交才会显示。按 Esc 或 F12 急停后，重启服务才能再次显示。
+
+`/frame` 排除提示层。遮挡检查只忽略当前实例自己的叠层窗口，其他窗口仍会触发原有保护。鼠标在目标区域外时也能显示提示，自动点击保护规则保持不变。
 
 ## 访问控制
 
@@ -117,6 +159,10 @@ uv run win-screen-bridge serve --window "目标标题" --host 0.0.0.0 --port 187
 | `GET /windows` | 当前可见窗口标题、句柄和客户区坐标及尺寸。该列表不限于绑定目标。 |
 | `GET /frame?format=png` | 返回 PNG，或用 `format=jpeg&quality=85`。响应头含 `X-Frame-Width`、`X-Frame-Height` 和 `X-Emergency-Stop`。无可用画面返回 204 和急停头。 |
 | `POST /click` | 发送一次点击。请求体必须为 `application/json`，最多 4096 字节。 |
+| `POST /display` | 替换图层。支持 `application/json`（最多 64 KiB）和 `image/png`（最多 16 MiB）。画布最多 3600 万像素。 |
+| `DELETE /display` | 清除提示，不带请求体。已经清空时重复调用也会成功。 |
+
+连接真实窗口时，`GET /status` 包含显示模式 `display_mode` 和当前显示状态 `display_visible`。显示请求成功返回 `200` 和 `{"ok":true}`。失败时检查 `reason`。数据无效或 PNG 尺寸不符返回 400，未开启显示返回 409，请求体过大返回 413，类型不支持返回 415。显示繁忙、急停、目标不可用或被遮挡返回 503。提示可能已失效时，先重新取帧再决定是否提交。
 
 ### 处理点击结果
 
@@ -161,9 +207,11 @@ uv run win-screen-bridge serve --replay .\frames
 uv run pytest -q
 ```
 
-测试中的输入调用使用模拟接口。如需验证实际 Windows 取图，可在运行测试前设置 `$env:BRIDGE_TEST_WINDOWS = "1"`，测试会短暂显示两个小色块，不发送真实点击。
+测试中的输入调用使用模拟接口。如需验证实际 Windows 取图和叠层，可在运行测试前设置 `$env:BRIDGE_TEST_WINDOWS = "1"`，测试会短暂显示小色块和透明提示层，不发送真实点击。
 
-## 后续建议
+## 路线图
+
+**独立预览窗口（计划中）。** 未来的 `--display-mode preview` 将复用 `/display` 接口，支持 JSON 提示和调用方自行绘制的 PNG。计划支持两种底图策略，既能在捕获画面上叠加标注，也能用空白画布展示调用方绘制的完整画面，并支持等比例缩放。当前仅提供 `disabled` 和 `overlay`。
 
 当前只支持单服务绑定单窗口。未来有多窗口需求时，可由一个服务维护已授权目标列表，按目标标识选择窗口，并集中管理系统鼠标互斥和急停。当前不建议同时启动多个可操作系统鼠标的实例。
 

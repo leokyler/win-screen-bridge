@@ -2,19 +2,20 @@
 
 **English** | [简体中文](https://github.com/leokyler/win-screen-bridge/blob/main/README.zh-CN.md)
 
-Capture a Windows application window over HTTP and send mouse clicks using image coordinates. The service runs on an interactive Windows desktop. The client can run on the same computer, in WSL2, or on another trusted host.
+Capture a Windows application window over HTTP, highlight where a person should click, or send clicks using image coordinates. The service runs on an interactive Windows desktop. The client can run on the same computer, in WSL2, or on another trusted host.
 
 **Each instance binds to one window.** The service locates the window, captures frames, checks whether clicks are allowed, and sends input. Your client interprets each frame, decides what to do, and checks the next frame to verify the result. To use the bridge with another application, select its window and operating modes. Application-specific logic stays in the client.
 
 | Use case | Recommended settings | Client workflow |
 |---|---|---|
 | Monitoring and OCR | `screen` + `disabled` | Capture frames periodically to read text or detect UI changes |
+| Guided manual clicks | `--click-mode disabled --display-mode overlay` | Highlight controls on the original window while a person operates it |
 | Fixed-area capture | `region` + `disabled` | Read only a dashboard value or preview pane |
 | Desktop UI testing | `screen` + `mouse` | Locate a button in a frame, click it, and check the result |
 | Native controls | `window` + `message` | Send messages to a control to test application compatibility |
 | Offline client debugging | `--replay` | Run recognition on saved images without interacting with the desktop |
 
-Version 0.2.0 supports one frame per request and single left or right clicks. For continuous monitoring, request the next frame as needed.
+The service returns one frame per request and supports single left or right clicks. For continuous monitoring, request the next frame as needed.
 
 ## Quick start
 
@@ -83,7 +84,9 @@ The service checks the visible bounding rectangles of top-level windows, so tran
 | `--capture-mode region --region X Y W H` | Captures a fixed screen rectangle in physical pixels. Coordinates can be negative. The rectangle stays in place when the window moves. |
 | `--click-mode mouse` | Uses the system cursor and SendInput. The default button hold time is 35 ms. |
 | `--click-mode message` | Posts button-down and button-up messages to the window or child control at the specified point without moving the cursor. Applications may ignore messages or change focus. There is no fallback to system clicks. |
-| `--click-mode disabled` | Allows only capture and queries. |
+| `--click-mode disabled` | Blocks automated clicks. Capture, queries and any explicitly enabled display remain available. |
+| `--display-mode disabled` | Default. No overlay window is created. |
+| `--display-mode overlay` | Shows a click-through layer on the capture area. Independent of click mode. |
 
 ### Fixed regions and image coordinates
 
@@ -96,6 +99,45 @@ uv run win-screen-bridge serve --window "Dashboard" --capture-mode region --regi
 The region must fit entirely inside the bound window's client area at startup and during use. If the window moves away, the service stops capturing and clicking that region even if another application takes its place.
 
 **The `--region` option uses screen coordinates. The `/click` endpoint uses coordinates in the original frame.** Here, image position (0, 0) maps to screen position (1100, 160). With clicks enabled, submit `{"x": 42, "y": 70}` to click screen position (1142, 230). If you resize the image for recognition, convert the coordinates back to the original image dimensions before submitting them.
+
+## Highlighting a manual click
+
+Start the bridge with both options below. **The default click mode is still `mouse`.** Overlay mode requires Windows 10 version 2004 or newer and the ability to exclude the layer from capture. If initialization fails the service refuses to start. Replay cannot display overlays.
+
+```powershell
+uv run win-screen-bridge serve --window "Example.txt" --click-mode disabled --display-mode overlay
+```
+
+From another terminal, highlight a point for three seconds. Use original frame pixels, just like `/click`. The user clicks directly in the application, even on a colored part of the overlay. The layer does not take focus, move the cursor or report manual clicks.
+
+```powershell
+$base = "http://127.0.0.1:18765"
+Invoke-RestMethod "$base/display" -Method Post -ContentType "application/json" -Body '{"x":42,"y":70}'
+```
+
+For multiple highlights, send a JSON object with 1–128 shapes. A `point` draws a 33 × 33 outline centered at (x, y), clipped to the frame. A `rect` starts at its top-left pixel and must fit entirely inside the frame. Use integers for pixel coordinates, sizes and stroke width (1–32, default 3). Colors use `#RRGGBB` or `#RRGGBBAA` (default `#00FF88`).
+
+```json
+{
+  "ttl_ms": 5000,
+  "shapes": [
+    {"type": "rect", "x": 120, "y": 240, "width": 80, "height": 50, "color": "#FFAA00", "stroke": 3},
+    {"type": "point", "x": 42, "y": 70}
+  ]
+}
+```
+
+For custom artwork, upload a single PNG matching the current frame dimensions exactly. Draw arrows, labels or a dimming mask on a transparent canvas in your client. Opaque pixels hide the underlying UI but still pass clicks through. Only grant display access to trusted callers.
+
+```powershell
+curl.exe -f -H "Content-Type: image/png" --data-binary "@overlay.png" "$base/display?ttl_ms=5000"
+# Clear early if the user has finished.
+Invoke-RestMethod "$base/display" -Method Delete
+```
+
+Each successful POST replaces the entire layer. Set `ttl_ms` once, in the query string or JSON body (1–60000 ms, default 3000). The layer follows the client area in `screen` and `window` modes. A fixed `region` stays at its screen coordinates. The service clears the layer on expiry, capture size changes, loss of the target, occlusion, an invalid region, emergency stop or shutdown. After clearing, send a fresh layer to display another hint. Esc/F12 blocks new layers until restart.
+
+The overlay is excluded from `/frame`. Only this instance's own overlay is ignored by occlusion checks. Other windows still trigger the usual safeguards. A hint can appear while the cursor is outside the target. The click guards remain unchanged.
 
 ## Access control
 
@@ -117,6 +159,10 @@ Binding to `0.0.0.0` listens on all IPv4 interfaces. Prefer a specific interface
 | `GET /windows` | Lists titles, handles, client-area origins, and dimensions for all visible windows, including other applications. |
 | `GET /frame?format=png` | Returns PNG by default. Use `format=jpeg&quality=85` for JPEG. Headers include `X-Frame-Width`, `X-Frame-Height`, and `X-Emergency-Stop`. If no frame is available, returns 204 with the emergency stop header. |
 | `POST /click` | Requests one click. Requires an `application/json` body of at most 4096 bytes. |
+| `POST /display` | Replace the layer using `application/json` (up to 64 KiB) or `image/png` (up to 16 MiB). Maximum 36 million pixels. |
+| `DELETE /display` | Clear the layer, even if already empty. Send no body. |
+
+For a live target, `GET /status` includes `display_mode` and `display_visible`. Display requests return `200` with `{"ok":true}` on success. Check `reason` on failure. Invalid data or mismatched PNG dimensions return 400, disabled display 409, excess bytes 413 and unsupported media 415. A busy display, emergency stop or unavailable/covered target returns 503. Fetch a fresh frame before retrying a stale hint.
 
 ### Handling click results
 
@@ -161,9 +207,11 @@ Each `/frame` request reads the next image. After the last image, the service re
 uv run pytest -q
 ```
 
-Tests mock input calls. To verify live Windows capture, set `$env:BRIDGE_TEST_WINDOWS = "1"` before running the tests. The tests briefly display two small color patches without sending real clicks.
+Tests mock input calls. To verify live Windows capture and overlay behavior, set `$env:BRIDGE_TEST_WINDOWS = "1"` before running the tests. The tests briefly display small color patches and a click-through layer without sending real clicks.
 
 ## Future work
+
+**Independent preview window (planned).** A future `--display-mode preview` would reuse `/display` for JSON hints and client-rendered PNGs. It could show the captured frame beneath annotations or a blank canvas for a complete client-rendered view, with proportional scaling. Only `disabled` and `overlay` are available today.
 
 Each service currently binds to one window. A future multi-window service could maintain a list of authorized targets, select windows by ID, serialize access to the system mouse, and manage emergency stops centrally. For now, avoid running multiple instances that can control the system mouse at the same time.
 

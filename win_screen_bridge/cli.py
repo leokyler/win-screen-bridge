@@ -76,8 +76,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     try:
         check_access(args.host, args.token)
         if args.replay is not None:
-            if args.region or args.capture_mode != "screen" or args.click_mode != "mouse":
-                raise ValueError("--replay 独立运行，不能同时指定其他截图或点击模式")
+            if (args.region or args.capture_mode != "screen" or args.click_mode != "mouse"
+                    or args.display_mode != "disabled"):
+                raise ValueError("--replay 独立运行，不能同时指定其他截图、点击或显示模式")
             backend = _ReplayImageBackend(args.replay)
         else:
             backend = Win32WindowBackend(
@@ -85,6 +86,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                 click_hold_ms=args.click_hold_ms,
                 capture_mode=args.capture_mode,
                 click_mode=args.click_mode,
+                display_mode=args.display_mode,
                 region=args.region,
             )
         server = BridgeServer(backend, host=args.host, port=args.port,
@@ -97,7 +99,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     host, port = server.server_address
     print(f"监听 http://{host}:{port} | 目标：{backend.describe()} | 鉴权：{'已开启' if args.token else '无'}")
     if args.replay is None:
-        print(f"截图 {args.capture_mode} | 点击 {args.click_mode} | ESC / F12 锁定急停，重启解除。")
+        print(f"截图 {args.capture_mode} | 点击 {args.click_mode} | 显示 {args.display_mode} | ESC / F12 锁定急停，重启解除。")
     print("Ctrl+C 停止服务。")
     try:
         server.serve_forever()
@@ -127,6 +129,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--region", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
                          help="固定屏幕区域，物理像素，须完整位于绑定窗口客户区内")
     p_serve.add_argument("--click-mode", choices=("mouse", "message", "disabled"), default="mouse")
+    p_serve.add_argument("--display-mode", choices=("disabled", "overlay"), default="disabled",
+                         help="透明提示层，默认关闭。仅人工点击时请同时指定 --click-mode disabled")
     p_serve.add_argument("--click-hold-ms", type=int, default=35, help="鼠标按下持续毫秒数（默认 35ms）")
     p_serve.add_argument("--replay", nargs="+", default=None, help="可选：以离线图片代替 Win32 窗口进行测试")
     p_serve.add_argument("--verbose", action="store_true", help="打印 HTTP 请求日志")
