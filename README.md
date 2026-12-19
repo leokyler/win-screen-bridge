@@ -83,7 +83,10 @@ The service checks the visible bounding rectangles of top-level windows, so tran
 | `--capture-mode screen` | Captures the client area from the screen and follows the window as it moves. Returns no frame when covered. |
 | `--capture-mode window` | Uses PrintWindow to request a rendering of the client area, even when covered. Some applications may return a black image. |
 | `--capture-mode region --region X Y W H` | Captures a fixed screen rectangle in physical pixels. Coordinates can be negative. The rectangle stays in place when the window moves. |
-| `--click-mode mouse` | Uses the system cursor and SendInput. The default button hold time is 35 ms. |
+| `--click-mode mouse` | Moves the system cursor with easing, pauses, then uses SendInput. The default hold is 35 ms. |
+| `--move-ms 300` | Mouse travel time budget (0–1000 ms). Short trips take less time. Longer trips may curve slightly. |
+| `--click-delay-ms 55` | Mouse pause before pressing (0–1000 ms, varies by ±20%). |
+| `--click-radius 2` | Random mouse offset of 1 to N pixels within the capture area and same native child window (N = 0–32). Falls back to the requested point. Use 0 for exact clicks, especially on small controls sharing a window. |
 | `--click-mode message` | Posts button-down and button-up messages to the window or child control at the specified point without moving the cursor. Applications may ignore messages or change focus. There is no fallback to system clicks. |
 | `--click-mode disabled` | Blocks automated clicks. Capture, queries and any explicitly enabled display remain available. |
 | `--capture-indicator on` / `off` | Marks the capture area on the desktop. On by default for live targets, independent of display mode. |

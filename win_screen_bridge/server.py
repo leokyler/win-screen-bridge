@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlparse
 from .display import BODY_LIMITS, decode_layer
 from .win32_capture import CaptureBackend, TargetUnavailable, list_visible_windows
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 
 class _RequestError(Exception):

@@ -1,5 +1,12 @@
 # Release notes / 版本说明
 
+## 0.2.2 (2026-12-19)
+
+- Mouse clicks now use eased movement, a short pause and a default 1–2 pixel offset. Use `--move-ms 0 --click-delay-ms 0 --click-radius 0` for immediate, exact clicks.
+- 真实鼠标默认平滑移动、短暂停顿并随机偏移 1～2 像素。使用 `--move-ms 0 --click-delay-ms 0 --click-radius 0` 恢复即时精确点击。
+- Cursor takeover, target movement or an emergency stop during travel cancels the click. Message mode is unchanged.
+- 移动途中手动接管鼠标、目标区域移动或触发急停，都会取消本次点击。后台消息模式保持不变。
+
 ## 0.2.1 (2026-12-19)
 
 **Startup change.** Live `serve` sessions now show a topmost, click-through capture outline by default, even with `--display-mode disabled`. The outline requires Windows 10 version 2004 (build 19041) or later and a successful `SetWindowDisplayAffinity` call. If either requirement fails, startup fails. Use `--capture-indicator off --display-mode disabled` to run without display windows. Third-party recorders and remote desktop tools may include the outline if they ignore capture exclusion.

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import random
 import sys
 import threading
 import time
@@ -55,6 +57,8 @@ class Win32WindowBackend:
 
     def __init__(self, title_substring: str = "线下聚会游戏", click_hold_ms: int = 35,
                  *, capture_mode: str = "screen", click_mode: str = "mouse",
+                 move_ms: int = 300, click_delay_ms: int = 55,
+                 click_radius: int = 2,
                  capture_indicator: str = "on",
                  display_mode: str = "disabled",
                  preview_base: str | None = None,
@@ -73,6 +77,8 @@ class Win32WindowBackend:
             raise ValueError("--capture-mode region requires --region X Y W H")
         if not 1 <= click_hold_ms <= 1000:
             raise ValueError("click-hold-ms must be between 1 and 1000")
+        if not 0 <= move_ms <= 1000 or not 0 <= click_delay_ms <= 1000:
+            raise ValueError("move-ms and click-delay-ms must be between 0 and 1000")
         self.region = Area(*region) if region is not None else None
         if self.region and (self.region.width <= 0 or self.region.height <= 0):
             raise ValueError("Region width and height must be positive")
@@ -81,6 +87,10 @@ class Win32WindowBackend:
             raise ValueError("Window title must not be empty")
         self.capture_mode, self.click_mode = capture_mode, click_mode
         self.click_hold_ms = click_hold_ms
+        self.move_ms, self.click_delay_ms = move_ms, click_delay_ms
+        if type(click_radius) is not int or not 0 <= click_radius <= 32:
+            raise ValueError("click-radius must be an integer between 0 and 32")
+        self.click_radius = click_radius
         matches = [w for w in list_visible_windows() if self.title_substring in str(w["title"])]
         if len(matches) != 1:
             raise RuntimeError(f"Title {self.title_substring!r} matched {len(matches)} windows; "
@@ -161,12 +171,11 @@ class Win32WindowBackend:
             return native.covered(self.hwnd, overlay, self._display.hwnd)
         return native.covered(self.hwnd, overlay)
 
-    def _guard(self, area: Area) -> str | None:
+    def _guard(self, area: Area, cursor: tuple[int, int] | None) -> str | None:
         if self.click_mode == "disabled":
             return "click_disabled"
         if self._covered():
             return "target_covered"
-        cursor = native.cursor()
         if not cursor or not area.contains(*cursor):
             return "cursor_outside"
         if not native.hit(self.hwnd, *cursor):
@@ -177,7 +186,7 @@ class Win32WindowBackend:
         area = None
         try:
             area = self._area()
-            reason = self._guard(area)
+            reason = self._guard(area, native.cursor())
             available = True
         except TargetUnavailable as exc:
             reason, available = str(exc), False
@@ -221,6 +230,59 @@ class Win32WindowBackend:
             return None
         return img
 
+    def _click_point(self, area: Area, x: int, y: int, child: int) -> tuple[int, int]:
+        radius = self.click_radius
+        if radius:
+            # Bound hit tests even for a very narrow target.
+            for _ in range(32):
+                dx = random.randint(-radius, radius)
+                dy = random.randint(-radius, radius)
+                if not 1 <= dx * dx + dy * dy <= radius * radius:
+                    continue
+                point = x + dx, y + dy
+                if area.contains(*point) and native.hit(self.hwnd, *point) == child:
+                    return point
+        return x, y
+
+    def _move_cursor(self, area: Area, start: tuple[int, int], end: tuple[int, int]) -> str | None:
+        # Use elapsed time so slow Win32 checks don't accumulate frame delays.
+        distance = math.dist(start, end)
+        travel = (85 + distance * 0.32) * random.uniform(0.88, 1.12)
+        duration = min(self.move_ms, travel) / 1000
+        # A quadratic Bezier stays inside the rectangle if its control point does.
+        bend = random.uniform(-1, 1) * min(0.09, 48 / distance) if distance > 60 else 0
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        cx = min(area.x + area.width - 1, max(area.x, start[0] + dx / 2 - dy * bend))
+        cy = min(area.y + area.height - 1, max(area.y, start[1] + dy / 2 + dx * bend))
+        began = time.monotonic()
+        previous = start
+        while previous != end:
+            elapsed = time.monotonic() - began
+            if elapsed < duration and self._stop.wait(min(1 / 120, duration - elapsed)):
+                return "emergency_stopped"
+            t = min(1.0, (time.monotonic() - began) / duration) if duration else 1.0
+            # Peak speed at one third of the trip, then a longer approach.
+            p = t * t * (6 - 8 * t + 3 * t * t)
+            q = 1 - p
+            x = round(q*q*start[0] + 2*q*p*cx + p*p*end[0])
+            y = round(q*q*start[1] + 2*q*p*cy + p*p*end[1])
+            if (x, y) == previous:
+                continue
+            if self._area() != area:
+                return "target_changed"
+            if self._covered() or not native.hit(self.hwnd, x, y):
+                return "target_covered"
+            if self.is_emergency_stop_pressed():
+                return "emergency_stopped"
+            if native.cursor() != previous:
+                return "cursor_moved"
+            if not native.move(x, y):
+                return "move_failed"
+            previous = (x, y)
+        if self._stop.wait(self.click_delay_ms * random.uniform(0.8, 1.2) / 1000):
+            return "emergency_stopped"
+        return None
+
     def click(self, x: int, y: int, label: str = "", button: str = "left") -> bool:
         return self.click_checked(x, y, label, button) is None
 
@@ -237,7 +299,8 @@ class Win32WindowBackend:
             if (type(x) is not int or type(y) is not int or button not in ("left", "right")
                     or not (0 <= x < area.width and 0 <= y < area.height)):
                 return "invalid_click"
-            if reason := self._guard(area):
+            start = native.cursor()
+            if reason := self._guard(area, start):
                 return reason
             px, py = area.x + x, area.y + y
             child = native.hit(self.hwnd, px, py)
@@ -246,8 +309,11 @@ class Win32WindowBackend:
             if self.is_emergency_stop_pressed():
                 return "emergency_stopped"
             if self.click_mode == "mouse":
-                if not native.move(px, py):
-                    return "move_failed"
+                if start is None:
+                    return "cursor_outside"
+                px, py = self._click_point(area, px, py, child)
+                if reason := self._move_cursor(area, start, (px, py)):
+                    return reason
                 emit = partial(native.mouse, button)
             else:
                 target = native.message_target(child, px, py, button)
@@ -257,7 +323,10 @@ class Win32WindowBackend:
 
             if self._area() != area or native.hit(self.hwnd, px, py) != child:
                 return "target_changed"
-            if reason := self._guard(area):
+            original = area.x + x, area.y + y
+            if (px, py) != original and native.hit(self.hwnd, *original) != child:
+                return "target_changed"
+            if reason := self._guard(area, native.cursor()):
                 return reason
             if self.click_mode == "mouse" and native.cursor() != (px, py):
                 return "cursor_moved"

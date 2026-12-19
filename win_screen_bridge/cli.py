@@ -87,6 +87,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             backend = Win32WindowBackend(
                 title_substring=args.window,
                 click_hold_ms=args.click_hold_ms,
+                move_ms=args.move_ms,
+                click_delay_ms=args.click_delay_ms,
+                click_radius=args.click_radius,
                 capture_mode=args.capture_mode,
                 capture_indicator=args.capture_indicator,
                 click_mode=args.click_mode,
@@ -150,6 +153,12 @@ def build_parser() -> argparse.ArgumentParser:
                               "Add --click-mode disabled when the user clicks manually")
     p_serve.add_argument("--preview-base", choices=("capture", "blank"),
                          help="Preview background: live capture (default) or a blank canvas")
+    p_serve.add_argument("--click-radius", type=int, default=2,
+                         help="Random mouse offset radius in pixels (0-32, 0 for exact, default: %(default)s)")
+    p_serve.add_argument("--move-ms", type=int, default=300,
+                         help="Maximum cursor travel time in mouse mode (0-1000 ms, default: %(default)s)")
+    p_serve.add_argument("--click-delay-ms", type=int, default=55,
+                         help="Pause before button-down in mouse mode (0-1000 ms, default: %(default)s)")
     p_serve.add_argument("--click-hold-ms", type=int, default=35,
                          help="Mouse button hold time in milliseconds (default: %(default)s)")
     p_serve.add_argument("--replay", nargs="+", default=None,

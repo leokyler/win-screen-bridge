@@ -83,7 +83,10 @@ uv run win-screen-bridge serve --window "示例文档.txt" --click-mode mouse
 | `--capture-mode screen` | 从屏幕读取目标客户区，跟随窗口移动。被遮挡时不返回画面。 |
 | `--capture-mode window` | 用 PrintWindow 请求窗口绘制客户区。被遮挡时仍可尝试取图，部分应用可能返回黑屏。 |
 | `--capture-mode region --region X Y W H` | 从屏幕读取固定矩形，使用物理像素，可有负坐标。窗口移动时矩形不跟随。 |
-| `--click-mode mouse` | 用系统光标和 SendInput 点击，默认按住 35 毫秒。 |
+| `--click-mode mouse` | 系统光标平滑移动，停顿后用 SendInput 点击，默认按住 35 毫秒。 |
+| `--move-ms 300` | 鼠标移动的计划时长上限（0～1000 毫秒）。短距离用时更少，长距离略带弧度。 |
+| `--click-delay-ms 55` | 鼠标落点后到按下前的停顿（0～1000 毫秒，上下浮动 20%）。 |
+| `--click-radius 2` | 鼠标随机偏移 1～N 像素（N 取 0～32），限捕获区和同一原生子窗口内。找不到合适落点时使用原坐标。多个小按钮共用一个窗口时，建议设为 0 精确点击。 |
 | `--click-mode message` | 向命中的窗口或子控件投递按下和释放消息，不移动光标。应用可能忽略消息或改变焦点。失败时不切换为系统点击。 |
 | `--click-mode disabled` | 禁止自动点击，仍可截图、查询和使用已开启的显示功能。 |
 | `--capture-indicator on` / `off` | 在桌面上标记捕获范围。绑定真实窗口时默认开启，与显示模式独立。 |

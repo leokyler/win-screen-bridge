@@ -85,7 +85,7 @@ def test_two_guards_before_any_input(desktop, mode, capture):
 
 def test_region_translation_and_binding(desktop):
     api, make = desktop
-    b = make(capture_mode="region", region=(-80, 40, 30, 20))
+    b = make(capture_mode="region", region=(-80, 40, 30, 20), move_ms=0, click_delay_ms=0, click_radius=0)
     b.capture_image()
     api.capture.assert_called_once_with(42, (-80, 40, 30, 20), False)
     assert b.click(29, 19, button="right")
@@ -97,6 +97,68 @@ def test_region_translation_and_binding(desktop):
         b.capture_image()
     assert not b.status()["target_available"]
     api.move.assert_called_once()
+
+
+def test_offset_rejects_outside_region_diagonal_and_other_child(desktop, monkeypatch):
+    api, make = desktop
+    b = make(capture_mode="region", region=(-80, 40, 30, 20), move_ms=0, click_delay_ms=0)
+    api.hit.side_effect = lambda hwnd, x, y: 44 if (x, y) == (-79, 40) else 43
+    monkeypatch.setattr(cap.random, "randint", Mock(side_effect=[-1, 0, 2, 2, 1, 0, 0, 2]))
+    assert b.click(0, 0)
+    api.move.assert_called_once_with(-80, 42)
+
+
+def test_no_valid_offset_keeps_original_point(desktop):
+    api, make = desktop
+    b = make(move_ms=0, click_delay_ms=0, click_radius=5)
+    api.hit.side_effect = lambda hwnd, x, y: 43 if (x, y) in [(-80, 40), (-90, 30)] else 44
+    assert b.click(10, 10)
+    api.move.assert_called_once_with(-90, 30)
+
+
+def test_curved_move_and_pause_before_press(desktop, monkeypatch):
+    api, make = desktop
+    b = make(capture_indicator="off", click_radius=0)
+    clock = Mock()
+    clock.monotonic.return_value = 0.0
+    monkeypatch.setattr(cap, "time", clock)
+    monkeypatch.setattr(cap, "random", Mock(uniform=lambda low, high: high))
+    waits = []
+
+    def advance(seconds):
+        waits.append(seconds)
+        clock.monotonic.return_value += seconds
+        return False
+
+    monkeypatch.setattr(b._stop, "wait", advance)
+    api.mouse.side_effect = lambda button, down: not down or waits[-1] == pytest.approx(0.066)
+    assert b.click(119, 20)
+    points = [c.args for c in api.move.call_args_list]
+    assert len(points) > 5 and points[-1] == (19, 40)
+    assert any(y > 40 for x, y in points)
+    assert all(-80 <= x <= 19 and 20 <= y < 100 for x, y in points)
+    assert [x for x, y in points] == sorted(x for x, y in points)
+
+
+@pytest.mark.parametrize("reason", ["cursor_moved", "emergency_stopped", "target_changed"])
+def test_interrupted_travel_never_clicks(desktop, reason):
+    api, make = desktop
+    b = make(capture_indicator="off")
+
+    def interrupt(x, y):
+        api.cursor.return_value = (x, y)
+        if reason == "cursor_moved":
+            api.cursor.return_value = (-70, 65)
+        elif reason == "emergency_stopped":
+            b._stop.set()
+        else:
+            api.client_rect.return_value = (-99, 20, 120, 80)
+        return True
+
+    api.move.side_effect = interrupt
+    assert b.click_checked(119, 20) == reason
+    api.move.assert_called_once()
+    api.mouse.assert_not_called()
 
 
 def test_message_targets_child_without_mouse_fallback(desktop):
@@ -125,7 +187,7 @@ def test_no_dispatch_if_occluded_mid_click_or_wrong_hit(desktop):
 
 def test_input_failures_and_sticky_stop(desktop):
     api, make = desktop
-    b = make()
+    b = make(click_radius=0)
     api.move.side_effect = None
     api.move.return_value = False
     assert b.click_checked(1, 1) == "move_failed"
@@ -241,7 +303,7 @@ def test_startup_defaults_and_auth(desktop, tmp_path):
 def test_protected_click_does_not_queue(desktop):
     api, make = desktop
     payload = {"x": 8, "y": 7}
-    backend = make()
+    backend = make(click_radius=0)
     with BridgeServer(backend, port=0) as s:
         with backend._input_lock:
             code, data = request(s, "/click", payload)
@@ -253,7 +315,7 @@ def test_protected_click_does_not_queue(desktop):
         assert request(s, "/status")[1]["click_allowed"]
         api.move.assert_not_called()
         assert request(s, "/click", payload)[1]["ok"]
-        api.move.assert_called_once_with(-92, 27)
+        api.move.assert_called_with(-92, 27)
 
 
 def test_auth_protects_all_routes(desktop):
