@@ -1,5 +1,14 @@
 # Release notes / 版本说明
 
+## 0.3.0 (2026-12-20)
+
+- Added global hotkey capture (`--hotkey COMBO[:LABEL]` and `--capture-dir DIR`) with append-only PNG + `index.jsonl` persistence. Emergency-stop keys (`esc`, `f12`) remain reserved.
+- 新增全局热键抓图（`--hotkey COMBO[:LABEL]` 与 `--capture-dir DIR`），支持追加式 PNG 与 `index.jsonl` 持久化存储，急停键（`esc`、`f12`）保持禁用。
+- Added authenticated capture endpoints (`GET /captures`, `GET /captures/next` long-polling, and `GET /captures/{id}`) and `hotkeys` / `capture_store` fields in `GET /status`.
+- 新增受鉴权保护的抓图接口（`GET /captures`、`GET /captures/next` 长轮询与 `GET /captures/{id}`），并在 `GET /status` 中返回 `hotkeys` 与 `capture_store` 状态。
+- Cursor travel and `/click` timing measurements now use `time.perf_counter()` for consistent sub-millisecond accuracy on Windows Python 3.11+.
+- 鼠标轨迹步进与 `/click` 耗时统计改用 `time.perf_counter()`，修复 Windows Python 3.11 下 15.6 ms 粗粒度时钟导致的计时偏差。
+
 ## 0.2.3 (2026-12-20)
 
 - Live `GET /status` reports `mouse_config`. Successful live `POST /click` responses include `requested`, `actual` and `timing_ms`.

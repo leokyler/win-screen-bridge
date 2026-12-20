@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "win-screen-bridge"
-version = "0.2.3"
+version = "0.3.0"
 description = "Lightweight Windows window capture & input HTTP bridge for Linux/WSL2 automation"
 readme = "README.md"
 license = "MIT"
