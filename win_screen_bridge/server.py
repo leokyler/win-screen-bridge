@@ -81,6 +81,7 @@ class BridgeServer:
         self._click_lock = threading.Lock()
         self._display_lock = threading.Lock()
         self._png_uploads = threading.BoundedSemaphore(2)
+        self._capture_waiters = threading.BoundedSemaphore(4)
         self._display_revision = 0
         self._frame_lock = threading.Lock()
         self._closing = threading.Event()
@@ -155,6 +156,136 @@ class BridgeServer:
                         self.send_header(k, v)
                 self.end_headers()
 
+            def _parse_image_format(self, qs: dict[str, list[str]]) -> tuple[str, int]:
+                fmt = (qs.get("format", ["png"])[0] or "png").strip().lower()
+                if fmt not in ("png", "jpeg", "jpg"):
+                    raise _RequestError(400, "unsupported_format")
+                try:
+                    quality = max(10, min(95, int(qs.get("quality", ["85"])[0])))
+                except ValueError:
+                    quality = 85
+                return fmt, quality
+
+            def _parse_uint(self, raw: str, reason: str, *, low: int = 0, high: int = 10**18) -> int:
+                if not raw or not raw.isascii() or not raw.isdecimal() or len(raw) > 19:
+                    raise _RequestError(400, reason)
+                val = int(raw)
+                if not low <= val <= high:
+                    raise _RequestError(400, reason)
+                return val
+
+            def _send_capture_record(
+                self,
+                store: Any,
+                record: Any,
+                fmt: str,
+                quality: int,
+                *,
+                missed: int | None = None,
+            ) -> None:
+                try:
+                    data, ctype = store.read_image(record, fmt, quality)
+                except FileNotFoundError:
+                    self._send_json(410, {"error": "capture_file_missing", "capture_id": record.id})
+                    return
+                except Exception:
+                    self._send_json(500, {"error": "capture_read_failed"})
+                    return
+                stopped = bool(parent.backend.is_emergency_stop_pressed())
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("X-Capture-Id", str(record.id))
+                self.send_header("X-Captured-At", record.captured_at)
+                self.send_header("X-Capture-Hotkey", record.hotkey)
+                self.send_header("X-Capture-Label", record.label)
+                if missed is not None:
+                    self.send_header("X-Capture-Missed", str(missed))
+                self.send_header("X-Frame-Width", str(record.width))
+                self.send_header("X-Frame-Height", str(record.height))
+                self.send_header("X-Emergency-Stop", "1" if stopped else "0")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _handle_captures_list(self, store: Any, qs: dict[str, list[str]]) -> None:
+                after_id = self._parse_uint(qs.get("after_id", ["0"])[0], "invalid_after_id")
+                limit = self._parse_uint(qs.get("limit", ["50"])[0], "invalid_limit", low=1, high=500)
+                records, last_id = store.list_records(after_id=after_id, limit=limit)
+                self._send_json(200, {"ok": True, "last_id": last_id, "captures": records})
+
+            def _handle_captures_next(self, store: Any, qs: dict[str, list[str]]) -> None:
+                fmt, quality = self._parse_image_format(qs)
+                raw_after = qs.get("after_id", ["0"])[0].strip().lower()
+                if raw_after == "latest":
+                    after_id: int | None = None
+                else:
+                    after_id = self._parse_uint(raw_after, "invalid_after_id")
+                wait_ms = self._parse_uint(
+                    qs.get("wait_ms", ["30000"])[0], "invalid_wait_ms", low=0, high=60000
+                )
+                if not parent._capture_waiters.acquire(blocking=False):
+                    self._send_json(503, {"error": "capture_wait_busy"})
+                    return
+                try:
+                    record, missed, stopped = store.wait_next(after_id, wait_ms, parent._closing)
+                finally:
+                    parent._capture_waiters.release()
+                if stopped or parent._closing.is_set():
+                    self.close_connection = True
+                    self._send_json(503, {"error": "service_stopping"})
+                    return
+                if record is None:
+                    stop_hdr = "1" if parent.backend.is_emergency_stop_pressed() else "0"
+                    self._send_empty(
+                        204,
+                        {"X-Emergency-Stop": stop_hdr, "X-Last-Capture-Id": str(store.last_id)},
+                    )
+                    return
+                self._send_capture_record(store, record, fmt, quality, missed=missed)
+
+            def _handle_capture_item(self, store: Any, capture_id: int, qs: dict[str, list[str]]) -> None:
+                fmt, quality = self._parse_image_format(qs)
+                record = store.get_record(capture_id)
+                if record is None:
+                    self._send_json(404, {"error": "capture_not_found"})
+                    return
+                self._send_capture_record(store, record, fmt, quality)
+
+            def _handle_captures(self, path: str, query: str) -> bool:
+                if path == "/captures":
+                    route = "list"
+                    capture_id = None
+                elif path == "/captures/next":
+                    route = "next"
+                    capture_id = None
+                elif path.startswith("/captures/"):
+                    tail = path[len("/captures/"):]
+                    try:
+                        capture_id = self._parse_uint(tail, "invalid_capture_id", low=1)
+                    except _RequestError:
+                        return False
+                    route = "item"
+                else:
+                    return False
+
+                store = getattr(parent.backend, "capture_store", None)
+                if store is None:
+                    self._send_json(409, {"error": "capture_hotkey_disabled"})
+                    return True
+
+                qs = parse_qs(query, keep_blank_values=True)
+                try:
+                    if route == "list":
+                        self._handle_captures_list(store, qs)
+                    elif route == "next":
+                        self._handle_captures_next(store, qs)
+                    else:
+                        assert capture_id is not None
+                        self._handle_capture_item(store, capture_id, qs)
+                except _RequestError as exc:
+                    self._send_json(exc.code, {"error": exc.reason})
+                return True
+
             def do_GET(self) -> None:  # noqa: N802
                 if not self._authorized():
                     return
@@ -186,14 +317,11 @@ class BridgeServer:
 
                 if parsed.path == "/frame":
                     qs = parse_qs(parsed.query)
-                    fmt = (qs.get("format", ["png"])[0] or "png").strip().lower()
-                    if fmt not in ("png", "jpeg", "jpg"):
-                        self._send_json(400, {"error": "unsupported_format"})
-                        return
                     try:
-                        quality = max(10, min(95, int(qs.get("quality", ["85"])[0])))
-                    except ValueError:
-                        quality = 85
+                        fmt, quality = self._parse_image_format(qs)
+                    except _RequestError as exc:
+                        self._send_json(exc.code, {"error": exc.reason})
+                        return
 
                     try:
                         img = parent._capture()
@@ -232,6 +360,9 @@ class BridgeServer:
                     self.send_header("X-Frame-Height", str(img.height))
                     self.end_headers()
                     self.wfile.write(data)
+                    return
+
+                if self._handle_captures(parsed.path, parsed.query):
                     return
 
                 self._send_json(404, {"error": "not_found"})
@@ -430,6 +561,8 @@ class BridgeServer:
 
     def close(self) -> None:
         self._closing.set()
+        if store := getattr(self.backend, "capture_store", None):
+            store.close()
         if close := getattr(self.backend, "close", None):
             close()
         if self._thread is not None and self._thread.is_alive():
