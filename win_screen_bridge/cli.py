@@ -77,11 +77,13 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         check_access(args.host, args.token)
         if args.preview_base is not None and args.display_mode != "preview":
             raise ValueError("--preview-base requires --display-mode preview")
+        if args.capture_dir is not None and not args.hotkey:
+            raise ValueError("--capture-dir requires at least one --hotkey")
         if args.replay is not None:
             if (args.region or args.capture_mode != "screen" or args.click_mode != "mouse"
-                    or args.display_mode != "disabled"):
+                    or args.display_mode != "disabled" or args.hotkey or args.capture_dir):
                 raise ValueError("--replay runs standalone and cannot be combined with other "
-                                 "capture, click or display modes")
+                                 "capture, click, display or hotkey modes")
             backend = _ReplayImageBackend(args.replay)
         else:
             backend = Win32WindowBackend(
@@ -96,6 +98,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                 display_mode=args.display_mode,
                 preview_base=args.preview_base,
                 region=args.region,
+                hotkeys=args.hotkey,
+                capture_dir=args.capture_dir,
             )
         server = BridgeServer(backend, host=args.host, port=args.port,
                               token=args.token, quiet=not args.verbose)
@@ -111,6 +115,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         print(f"Capture {args.capture_mode} | indicator {args.capture_indicator} | "
               f"click {args.click_mode} | display {args.display_mode} | "
               f"ESC / F12 locks the emergency stop until restart.")
+        if isinstance(backend, Win32WindowBackend) and backend.hotkeys and backend.capture_store:
+            keys = ", ".join(
+                f"{h.raw}:{h.label}" if h.label else h.raw for h in backend.hotkeys
+            )
+            print(f"Hotkeys [{keys}] -> {backend.capture_store.directory}")
     print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()
@@ -161,6 +170,12 @@ def build_parser() -> argparse.ArgumentParser:
                          help="Pause before button-down in mouse mode (0-1000 ms, default: %(default)s)")
     p_serve.add_argument("--click-hold-ms", type=int, default=35,
                          help="Mouse button hold time in milliseconds (default: %(default)s)")
+    p_serve.add_argument("--hotkey", action="append", default=None, metavar="COMBO[:LABEL]",
+                         help="Global hotkey to capture and save a frame, e.g. 'ctrl+shift+s' "
+                              "or 'alt+1:battle' (may be repeated)")
+    p_serve.add_argument("--capture-dir", default=None, metavar="DIR",
+                         help="Directory for persisted hotkey captures "
+                              "(default: ~/.win-screen-bridge/captures)")
     p_serve.add_argument("--replay", nargs="+", default=None,
                          help="Optional: use offline images instead of a Win32 window for testing")
     p_serve.add_argument("--verbose", action="store_true", help="Print HTTP request logs")

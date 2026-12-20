@@ -9,11 +9,13 @@ import threading
 import time
 from concurrent.futures import Future
 from functools import partial
+from pathlib import Path
 from queue import Empty, Full, Queue
-from typing import NamedTuple, Protocol
+from typing import NamedTuple, Protocol, Sequence
 
 from PIL import Image
 
+from .captures import CaptureStore, HotkeySpec, default_capture_dir, parse_hotkeys
 from .display import DEFAULT_TTL, indicator_layer
 
 if sys.platform == "win32":
@@ -65,7 +67,9 @@ class Win32WindowBackend:
                  capture_indicator: str = "on",
                  display_mode: str = "disabled",
                  preview_base: str | None = None,
-                 region: tuple[int, int, int, int] | None = None) -> None:
+                 region: tuple[int, int, int, int] | None = None,
+                 hotkeys: Sequence[str] | None = None,
+                 capture_dir: str | Path | None = None) -> None:
         if sys.platform != "win32":
             raise RuntimeError("Windows only; use --replay on other systems.")
         if capture_mode not in ("screen", "window", "region") or click_mode not in ("mouse", "message", "disabled"):
@@ -78,6 +82,9 @@ class Win32WindowBackend:
             raise ValueError("--preview-base is only for preview mode and accepts capture or blank")
         if (capture_mode == "region") != (region is not None):
             raise ValueError("--capture-mode region requires --region X Y W H")
+        if capture_dir is not None and not hotkeys:
+            raise ValueError("--capture-dir requires at least one --hotkey")
+        self.hotkeys: tuple[HotkeySpec, ...] = parse_hotkeys(hotkeys) if hotkeys else ()
         if not 1 <= click_hold_ms <= 1000:
             raise ValueError("click-hold-ms must be between 1 and 1000")
         if not 0 <= move_ms <= 1000 or not 0 <= click_delay_ms <= 1000:
@@ -113,6 +120,12 @@ class Win32WindowBackend:
         self.preview_base = (preview_base or "capture") if display_mode == "preview" else None
         self._display = None
         self._overlay = None
+        self.capture_store: CaptureStore | None = None
+        self._hotkey_listener = None
+        self._hotkey_worker: threading.Thread | None = None
+        self._hotkey_queue: Queue[HotkeySpec | None] | None = None
+        self._last_hotkey_at: dict[str, float] = {}
+        self.hotkey_debounce_s = 0.15
         if capture_indicator == "on" or display_mode == "overlay":
             self._overlay = _Overlay(self)
         if display_mode == "overlay":
@@ -124,6 +137,28 @@ class Win32WindowBackend:
             except Exception:
                 self._closed.set()
                 if self._overlay:
+                    self._overlay.close()
+                raise
+        if self.hotkeys:
+            try:
+                target_dir = Path(capture_dir) if capture_dir is not None else default_capture_dir()
+                self.capture_store = CaptureStore(target_dir)
+                self._hotkey_queue = Queue(maxsize=32)
+                self._hotkey_worker = threading.Thread(
+                    target=self._run_hotkey_captures,
+                    name="bridge-hotkey-capture",
+                    daemon=True,
+                )
+                self._hotkey_worker.start()
+                self._hotkey_listener = native.HotkeyListener(self.hotkeys, self._on_hotkey)
+            except Exception:
+                self._closed.set()
+                self._stop_hotkey_worker()
+                if self.capture_store is not None:
+                    self.capture_store.close()
+                if self._display:
+                    self._display.close()
+                if self._overlay and self._overlay is not self._display:
                     self._overlay.close()
                 raise
         self._watcher = threading.Thread(target=self._watch_keys, name="bridge-stop", daemon=True)
@@ -142,9 +177,81 @@ class Win32WindowBackend:
             self._stop.set()
         return self._stop.is_set()
 
+    def _on_hotkey(self, spec: HotkeySpec) -> None:
+        if self._closed.is_set() or self._hotkey_queue is None:
+            return
+        now = time.monotonic()
+        if now - self._last_hotkey_at.get(spec.raw, -1e9) < self.hotkey_debounce_s:
+            return
+        self._last_hotkey_at[spec.raw] = now
+        try:
+            self._hotkey_queue.put_nowait(spec)
+        except Full:
+            self._hotkey_capture_failed(spec, "capture_queue_full")
+
+    def _run_hotkey_captures(self) -> None:
+        assert self._hotkey_queue is not None
+        while not self._closed.is_set():
+            spec = self._hotkey_queue.get()
+            if spec is None or self._closed.is_set():
+                return
+            self._handle_hotkey_capture(spec)
+
+    def _handle_hotkey_capture(self, spec: HotkeySpec) -> None:
+        if self.capture_store is None:
+            return
+        try:
+            image = self.capture_image()
+        except TargetUnavailable as exc:
+            self._hotkey_capture_failed(spec, str(exc))
+            return
+        except Exception:
+            self._hotkey_capture_failed(spec, "capture_failed")
+            return
+        if image is None:
+            self._hotkey_capture_failed(spec, "target_covered")
+            return
+        try:
+            self.capture_store.save(
+                image,
+                hotkey=spec.raw,
+                label=spec.label,
+                target=self.describe(),
+            )
+        except Exception:
+            self._hotkey_capture_failed(spec, "save_failed")
+
+    def _hotkey_capture_failed(self, spec: HotkeySpec, reason: str) -> None:
+        print(f"[hotkey {spec.raw}] capture failed: {reason}", file=sys.stderr)
+        try:
+            native.beep()
+        except Exception:
+            pass
+        if self.capture_store is not None:
+            self.capture_store.record_error(reason)
+
+    def _stop_hotkey_worker(self) -> None:
+        if self._hotkey_queue is not None:
+            while True:
+                try:
+                    self._hotkey_queue.get_nowait()
+                except Empty:
+                    break
+            try:
+                self._hotkey_queue.put_nowait(None)
+            except Full:
+                pass
+        if self._hotkey_worker is not None and self._hotkey_worker.is_alive():
+            self._hotkey_worker.join(timeout=2)
+
     def close(self) -> None:
         self._stop.set()
         self._closed.set()
+        if self._hotkey_listener is not None:
+            self._hotkey_listener.close()
+        self._stop_hotkey_worker()
+        if self.capture_store is not None:
+            self.capture_store.close()
         if self._display:
             self._display.close()
         if self._overlay and self._overlay is not self._display:
@@ -209,6 +316,8 @@ class Win32WindowBackend:
                     display_mode=self.display_mode,
                     display_visible=bool(self._display and self._display.visible.is_set()),
                     preview_base=self.preview_base,
+                    hotkeys=[{"hotkey": h.raw, "label": h.label} for h in self.hotkeys],
+                    capture_store=self.capture_store.status() if self.capture_store else None,
                     click_mode=self.click_mode, click_allowed=reason is None, reason=reason)
 
     def display_size(self) -> tuple[int, int]:

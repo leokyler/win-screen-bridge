@@ -9,6 +9,7 @@
 | 使用场景 | 推荐配置 | 调用方可以做什么 |
 |---|---|---|
 | 窗口监看、OCR | `screen` + `disabled` | 定时获取应用画面，识别文字或比对界面变化 |
+| 热键触发采集与记录 | `--hotkey ctrl+shift+s --click-mode disabled` | 按专用组合键持久化截图，客户端长轮询获取并分析入库 |
 | 人工点击引导 | `--click-mode disabled --display-mode overlay` | 在原窗口上标出操作位置，由用户点击 |
 | 独立预览 | `--click-mode disabled --display-mode preview` | 在单独的窗口中查看高亮或调用方绘制的 PNG |
 | 固定区域采集 | `region` + `disabled` | 只读取仪表盘中的数值区或预览区 |
@@ -94,6 +95,8 @@ uv run win-screen-bridge serve --window "示例文档.txt" --click-mode mouse
 | `--display-mode overlay` | 在捕获区域上显示可穿透的提示层，与点击模式独立。 |
 | `--display-mode preview` | 打开可移动、可调整大小的只读预览窗口。 |
 | `--preview-base capture` / `blank` | 仅用于独立预览。可选实时截图（默认）或黑色空白画布。 |
+| `--hotkey COMBO[:LABEL]` | 注册全局专用组合键（如 `ctrl+shift+s`、`alt+1:score`），可重复指定。按下时抓图并持久化保存，供客户端按序读取。 |
+| `--capture-dir DIR` | 自定义热键截图保存目录（需配合 `--hotkey`）。默认保存到 `~/.win-screen-bridge/captures`。 |
 
 ### 捕获框
 
@@ -175,6 +178,24 @@ uv run win-screen-bridge serve --window "示例文档.txt" --click-mode disabled
 
 提示到期或调用 `DELETE /display` 后，窗口保留底图。关闭预览会隐藏窗口，下次成功提交时重新显示。最小化会暂停刷新并清除提示。捕获尺寸变化、目标丢失、区域失效或急停也会清除提示。按 Esc 或 F12 急停后，重启服务才能恢复预览。`/frame` 始终返回原始截图。
 
+## 热键主动抓图与持久化
+
+通过 `--hotkey` 注册一个或多个专用组合键（至少包含 `ctrl`、`alt`、`shift`、`win` 之一，不能使用急停保留键 `esc` 或 `f12`）。如与其他应用热键冲突，服务会在启动时直接报错退出，便于显式更换。
+
+```powershell
+uv run win-screen-bridge serve --window "示例文档.txt" --click-mode disabled --hotkey "ctrl+shift+s" --hotkey "alt+1:score"
+```
+
+按下热键后，服务自动抓图并以 PNG 和追加式 `index.jsonl` 持久化保存到 `~/.win-screen-bridge/captures`（可用 `--capture-dir` 自定义路径）。重启服务后会延续既有编号，抓图成功时捕获框亮绿 2 秒；窗口被遮挡或失效时不会保存脏图，而是更新 `status.capture_store.last_error`、打印终端提示并发出系统提示音。
+
+客户端通过长轮询 `GET /captures/next` 按 `after_id` 顺序消费，无需客户端监听端口；客户端处理耗时较长或短暂重启期间产生的热键截图都会保留在服务端，按序续传不丢图。
+
+```powershell
+$base = "http://127.0.0.1:18765"
+# 等待下一张新按热键的截图（after_id=latest 跳过启动前的历史记录）
+curl.exe -f -D - "$base/captures/next?after_id=latest&wait_ms=30000" -o capture.png
+```
+
 ## 访问控制
 
 仅本机访问时建议保留回环地址。WSL2 镜像网络可先尝试该地址。非回环地址必须设置 Bearer 令牌，可用环境变量 `WIN_SCREEN_BRIDGE_TOKEN` 或 `--token`。本机也可启用同样的鉴权。启用后所有接口都需要 `Authorization: Bearer <令牌>`。
@@ -194,6 +215,9 @@ uv run win-screen-bridge serve --window "目标标题" --host 0.0.0.0 --port 187
 | `GET /status` | 连接真实窗口时另含 `target_available`、`area`、`capture_mode`、`click_mode`、`click_allowed` 和 `reason`。目标不可用时 `ok` 为 false。 |
 | `GET /windows` | 当前可见窗口标题、句柄和客户区坐标及尺寸。该列表不限于绑定目标。 |
 | `GET /frame?format=png` | 返回 PNG，或用 `format=jpeg&quality=85`。响应头含 `X-Frame-Width`、`X-Frame-Height` 和 `X-Emergency-Stop`。无可用画面返回 204 和急停头。 |
+| `GET /captures/next?after_id=0&wait_ms=30000` | 长轮询等待下一张热键截图（`after_id` 也支持 `latest`，`wait_ms` 范围 `0`～`60000`，支持 `format`/`quality`）。超时返回 204 和 `X-Last-Capture-Id`；成功返回二进制图片及 `X-Capture-Id`、`X-Captured-At`、`X-Capture-Hotkey`、`X-Capture-Label`、`X-Capture-Missed`、`X-Frame-Width`、`X-Frame-Height`、`X-Emergency-Stop`。 |
+| `GET /captures?after_id=0&limit=50` | 返回已持久化热键截图的元信息列表（`limit` 范围 `1`～`500`）和 `last_id`。 |
+| `GET /captures/{id}?format=png` | 按编号读取历史热键截图（支持 `format`/`quality`）。编号不存在返回 404，文件已被手动移除返回 410。 |
 | `POST /click` | 发送一次点击。请求体必须为 `application/json`，最多 4096 字节。 |
 | `POST /display` | 替换图层。支持 `application/json`（最多 64 KiB）和 `image/png`（最多 16 MiB）。画布最多 3600 万像素。 |
 | `DELETE /display` | 清除提示，不带请求体。已经清空时重复调用也会成功。 |

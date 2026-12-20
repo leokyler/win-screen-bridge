@@ -248,3 +248,22 @@ def test_native_preview(display_target):
         wait_until(lambda: sample(width//2, height//2) == 128)
         b.display(None)
         wait_until(lambda: sample(width//2, height//2) == 0)
+
+
+@pytest.mark.skipif(sys.platform != "win32" or os.getenv("BRIDGE_TEST_WINDOWS") != "1",
+                    reason="requires opt-in interactive Windows desktop")
+def test_native_hotkey_registration_and_conflict():
+    from win_screen_bridge import _win32 as n
+    from win_screen_bridge.captures import parse_hotkeys
+
+    specs = parse_hotkeys(["ctrl+alt+shift+f11"])
+    first = n.HotkeyListener(specs, lambda _spec: None)
+    try:
+        with pytest.raises(RuntimeError, match="already registered"):
+            n.HotkeyListener(specs, lambda _spec: None)
+    finally:
+        first.close()
+
+    # After closing the first listener, the same hotkey can be registered again cleanly.
+    second = n.HotkeyListener(specs, lambda _spec: None)
+    second.close()

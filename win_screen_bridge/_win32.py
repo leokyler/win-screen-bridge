@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ctypes as c
 from ctypes import wintypes as w
+from concurrent.futures import Future
 from contextlib import contextmanager
 import sys
+import threading
 from typing import NamedTuple
 
 from PIL import Image
@@ -13,6 +15,7 @@ from PIL import Image
 user = c.WinDLL("user32", use_last_error=True)
 gdi = c.WinDLL("gdi32", use_last_error=True)
 dwm = c.WinDLL("dwmapi", use_last_error=True)
+kernel = c.WinDLL("kernel32", use_last_error=True)
 
 
 def _bind(lib, name, result, *params):
@@ -416,3 +419,78 @@ class PreviewWindow:
             self._tick()
             return 0
         return _default(hwnd, msg, wp, lp)
+
+
+_register_hotkey = _bind(user, "RegisterHotKey", B, H, I, U, U)
+_unregister_hotkey = _bind(user, "UnregisterHotKey", B, H, I)
+_get_message = _bind(user, "GetMessageW", I, PTR, H, U, U)
+_post_thread = _bind(user, "PostThreadMessageW", B, D, U, w.WPARAM, w.LPARAM)
+_current_tid = _bind(kernel, "GetCurrentThreadId", D)
+_beep = _bind(user, "MessageBeep", B, U)
+
+
+def beep() -> None:
+    _beep(0x00000030)  # MB_ICONEXCLAMATION
+
+
+class HotkeyListener:
+    """Own global RegisterHotKey bindings on a dedicated Win32 message thread."""
+
+    def __init__(self, hotkeys, on_trigger) -> None:
+        self._hotkeys = tuple(hotkeys)
+        self._on_trigger = on_trigger
+        self._ready: Future[int] = Future()
+        self._closed = threading.Event()
+        self._tid: int | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True, name="bridge-hotkey")
+        self._thread.start()
+        try:
+            self._tid = self._ready.result(timeout=3)
+        except Exception:
+            self._closed.set()
+            raise
+
+    def _run(self) -> None:
+        msg = w.MSG()
+        # Ensure this thread has a message queue before exposing its thread ID.
+        _peek(c.byref(msg), None, 0, 0, 0)
+        tid = int(_current_tid())
+        registered: dict[int, object] = {}
+        try:
+            for idx, spec in enumerate(self._hotkeys, start=1):
+                if not _register_hotkey(None, idx, spec.modifiers | 0x4000, spec.vk):
+                    err = c.get_last_error()
+                    if err == 1409:  # ERROR_HOTKEY_ALREADY_REGISTERED
+                        raise RuntimeError(
+                            f"Hotkey {spec.raw!r} is already registered by another application; "
+                            f"choose a different --hotkey"
+                        )
+                    raise RuntimeError(
+                        f"Cannot register hotkey {spec.raw!r}: Win32 error {err}"
+                    )
+                registered[idx] = spec
+        except Exception as exc:
+            for idx in registered:
+                _unregister_hotkey(None, idx)
+            self._ready.set_exception(exc)
+            return
+
+        self._ready.set_result(tid)
+        try:
+            while not self._closed.is_set():
+                res = _get_message(c.byref(msg), None, 0, 0)
+                if res <= 0:
+                    break
+                if msg.message == 0x0312:  # WM_HOTKEY
+                    spec = registered.get(int(msg.wParam))
+                    if spec is not None:
+                        self._on_trigger(spec)
+        finally:
+            for idx in registered:
+                _unregister_hotkey(None, idx)
+
+    def close(self) -> None:
+        self._closed.set()
+        if self._tid is not None:
+            _post_thread(self._tid, 0x0012, 0, 0)  # WM_QUIT
+        self._thread.join(timeout=2)

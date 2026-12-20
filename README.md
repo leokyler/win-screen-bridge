@@ -9,6 +9,7 @@ Capture a Windows application window over HTTP, highlight where a person should 
 | Use case | Recommended settings | Client workflow |
 |---|---|---|
 | Monitoring and OCR | `screen` + `disabled` | Capture frames periodically to read text or detect UI changes |
+| Hotkey capture and logging | `--hotkey ctrl+shift+s --click-mode disabled` | Press a dedicated hotkey to persist frames; client long-polls and processes them in order |
 | Guided manual clicks | `--click-mode disabled --display-mode overlay` | Highlight controls on the original window while a person operates it |
 | Annotated preview | `--click-mode disabled --display-mode preview` | Inspect highlights or a client-rendered PNG in a separate window |
 | Fixed-area capture | `region` + `disabled` | Read only a dashboard value or preview pane |
@@ -94,6 +95,8 @@ The service checks the visible bounding rectangles of top-level windows, so tran
 | `--display-mode overlay` | Shows a click-through layer on the capture area. Independent of click mode. |
 | `--display-mode preview` | Opens a movable, resizable, read-only window. |
 | `--preview-base capture` / `blank` | Preview only. Use live frames (default) or a black canvas. |
+| `--hotkey COMBO[:LABEL]` | Register a global hotkey (e.g. `ctrl+shift+s` or `alt+1:score`; repeatable) that captures and persists a frame for clients to consume. |
+| `--capture-dir DIR` | Custom directory for persisted hotkey captures (requires `--hotkey`). Defaults to `~/.win-screen-bridge/captures`. |
 
 ### Capture indicator
 
@@ -175,6 +178,24 @@ The preview opens without taking focus. Move it beside the application or to a s
 
 Expiry and `DELETE /display` clear the annotation and leave the base visible. Closing the preview hides it until the next successful POST. Minimizing pauses refresh and clears the hint. A changed capture size, lost target, invalid region or emergency stop also clears the hint. Esc/F12 stops preview refresh until restart. `/frame` always returns the original capture.
 
+## Hotkey-triggered persistent captures
+
+Use `--hotkey` to register one or more dedicated key combinations (each must include at least one of `ctrl`, `alt`, `shift`, or `win`, and cannot use the reserved emergency-stop keys `esc` or `f12`). If a hotkey is already registered by another application, the service refuses to start so you can explicitly pick another combination.
+
+```powershell
+uv run win-screen-bridge serve --window "Example.txt" --click-mode disabled --hotkey "ctrl+shift+s" --hotkey "alt+1:score"
+```
+
+Each hotkey press captures a frame and persists it as a PNG file alongside an append-only `index.jsonl` in `~/.win-screen-bridge/captures` (override with `--capture-dir`). Capture IDs continue monotonically across restarts. Successful hotkey captures light up the capture indicator for two seconds; failed captures (such as an occluded target) are not saved, update `status.capture_store.last_error`, print to stderr, and emit a system alert beep.
+
+Clients consume captures sequentially via long polling on `GET /captures/next`, without needing to expose a port on the client side.
+
+```powershell
+$base = "http://127.0.0.1:18765"
+# Wait for the next new hotkey capture (after_id=latest skips prior captures)
+curl.exe -f -D - "$base/captures/next?after_id=latest&wait_ms=30000" -o capture.png
+```
+
 ## Access control
 
 Keep the loopback address for local access. Try it first with WSL2 mirrored networking as well. Binding to a non-loopback address requires a bearer token. Set it via `WIN_SCREEN_BRIDGE_TOKEN` or `--token`. You can also enable authentication locally. Once enabled, every endpoint requires `Authorization: Bearer <token>`.
@@ -194,6 +215,9 @@ Binding to `0.0.0.0` listens on all IPv4 interfaces. Prefer a specific interface
 | `GET /status` | For a live window, also reports `target_available`, `area`, `capture_mode`, `click_mode`, `click_allowed`, and `reason`. If the target is unavailable, `ok` is false. |
 | `GET /windows` | Lists titles, handles, client-area origins, and dimensions for all visible windows, including other applications. |
 | `GET /frame?format=png` | Returns PNG by default. Use `format=jpeg&quality=85` for JPEG. Headers include `X-Frame-Width`, `X-Frame-Height`, and `X-Emergency-Stop`. If no frame is available, returns 204 with the emergency stop header. |
+| `GET /captures/next?after_id=0&wait_ms=30000` | Long-polls for the next persisted hotkey capture (`after_id` also accepts `latest`; `wait_ms` is `0`–`60000`; supports `format` and `quality`). Returns 204 with `X-Last-Capture-Id` on timeout, or 200 with image bytes and `X-Capture-Id`, `X-Captured-At`, `X-Capture-Hotkey`, `X-Capture-Label`, `X-Capture-Missed`, `X-Frame-Width`, `X-Frame-Height`, and `X-Emergency-Stop`. |
+| `GET /captures?after_id=0&limit=50` | Lists persisted hotkey capture metadata (`limit` `1`–`500`) and `last_id`. |
+| `GET /captures/{id}?format=png` | Fetches a specific persisted capture by ID (supports `format` and `quality`). Returns 404 if unknown, or 410 if the PNG file was removed from disk. |
 | `POST /click` | Requests one click. Requires an `application/json` body of at most 4096 bytes. |
 | `POST /display` | Replace the layer using `application/json` (up to 64 KiB) or `image/png` (up to 16 MiB). Maximum 36 million pixels. |
 | `DELETE /display` | Clear the layer, even if already empty. Send no body. |
