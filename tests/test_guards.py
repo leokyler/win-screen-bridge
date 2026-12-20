@@ -10,44 +10,10 @@ from unittest.mock import Mock, call
 from PIL import Image
 import pytest
 
+from tests.conftest import wait_for
 from win_screen_bridge import win32_capture as cap
 from win_screen_bridge.cli import build_parser, main
 from win_screen_bridge.server import BridgeServer
-
-
-@pytest.fixture
-def desktop(monkeypatch):
-    api = Mock()
-    api.owner.return_value = (7, 8)
-    api.title.return_value = "fixture"
-    api.windows.return_value = [{"title": "fixture", "hwnd": 42}]
-    api.client_rect.return_value = (-100, 20, 120, 80)
-    api.visible.return_value = True
-    api.covered.return_value = False
-    api.stop_pressed.return_value = False
-    api.hit.return_value = 43
-    api.cursor.return_value = (-80, 40)
-    api.capture.return_value = Image.new("RGB", (120, 80))
-    api.mouse.return_value = True
-    api.post.return_value = True
-
-    def move(x, y):
-        api.cursor.return_value = (x, y)
-        return True
-
-    api.move.side_effect = move
-    monkeypatch.setattr(cap, "native", api, raising=False)
-    monkeypatch.setattr(cap, "sys", Mock(platform="win32"))
-    backends = []
-
-    def make(**kw):
-        backend = cap.Win32WindowBackend("fixture", click_hold_ms=1, **kw)
-        backends.append(backend)
-        return backend
-
-    yield api, make
-    for b in backends:
-        b.close()
 
 
 def request(server, path, body=None, ctype="application/json"):
@@ -392,13 +358,6 @@ def display_request(server, data=None, content_type="application/json", query=""
         return response.status, json.loads(response.read())
     finally:
         conn.close()
-
-
-def wait_for(predicate):
-    end = time.monotonic() + 2
-    while not predicate():
-        assert time.monotonic() < end
-        time.sleep(0.01)
 
 
 def test_display_default_replay_and_auth(desktop, tmp_path):

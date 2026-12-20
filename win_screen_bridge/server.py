@@ -207,83 +207,84 @@ class BridgeServer:
                 self.end_headers()
                 self.wfile.write(data)
 
+            def _handle_captures_list(self, store: Any, qs: dict[str, list[str]]) -> None:
+                after_id = self._parse_uint(qs.get("after_id", ["0"])[0], "invalid_after_id")
+                limit = self._parse_uint(qs.get("limit", ["50"])[0], "invalid_limit", low=1, high=500)
+                records, last_id = store.list_records(after_id=after_id, limit=limit)
+                self._send_json(200, {"ok": True, "last_id": last_id, "captures": records})
+
+            def _handle_captures_next(self, store: Any, qs: dict[str, list[str]]) -> None:
+                fmt, quality = self._parse_image_format(qs)
+                raw_after = qs.get("after_id", ["0"])[0].strip().lower()
+                if raw_after == "latest":
+                    after_id: int | None = None
+                else:
+                    after_id = self._parse_uint(raw_after, "invalid_after_id")
+                wait_ms = self._parse_uint(
+                    qs.get("wait_ms", ["30000"])[0], "invalid_wait_ms", low=0, high=60000
+                )
+                if not parent._capture_waiters.acquire(blocking=False):
+                    self._send_json(503, {"error": "capture_wait_busy"})
+                    return
+                try:
+                    record, missed, stopped = store.wait_next(after_id, wait_ms, parent._closing)
+                finally:
+                    parent._capture_waiters.release()
+                if stopped or parent._closing.is_set():
+                    self.close_connection = True
+                    self._send_json(503, {"error": "service_stopping"})
+                    return
+                if record is None:
+                    stop_hdr = "1" if parent.backend.is_emergency_stop_pressed() else "0"
+                    self._send_empty(
+                        204,
+                        {"X-Emergency-Stop": stop_hdr, "X-Last-Capture-Id": str(store.last_id)},
+                    )
+                    return
+                self._send_capture_record(store, record, fmt, quality, missed=missed)
+
+            def _handle_capture_item(self, store: Any, capture_id: int, qs: dict[str, list[str]]) -> None:
+                fmt, quality = self._parse_image_format(qs)
+                record = store.get_record(capture_id)
+                if record is None:
+                    self._send_json(404, {"error": "capture_not_found"})
+                    return
+                self._send_capture_record(store, record, fmt, quality)
+
             def _handle_captures(self, path: str, query: str) -> bool:
-                if path != "/captures" and not path.startswith("/captures/"):
-                    return False
-                store = getattr(parent.backend, "capture_store", None)
                 if path == "/captures":
-                    if store is None:
-                        self._send_json(409, {"error": "capture_hotkey_disabled"})
-                        return True
-                    qs = parse_qs(query, keep_blank_values=True)
+                    route = "list"
+                    capture_id = None
+                elif path == "/captures/next":
+                    route = "next"
+                    capture_id = None
+                elif path.startswith("/captures/"):
+                    tail = path[len("/captures/"):]
                     try:
-                        after_id = self._parse_uint(qs.get("after_id", ["0"])[0], "invalid_after_id")
-                        limit = self._parse_uint(qs.get("limit", ["50"])[0], "invalid_limit", low=1, high=500)
-                    except _RequestError as exc:
-                        self._send_json(exc.code, {"error": exc.reason})
-                        return True
-                    records, last_id = store.list_records(after_id=after_id, limit=limit)
-                    self._send_json(200, {"ok": True, "last_id": last_id, "captures": records})
+                        capture_id = self._parse_uint(tail, "invalid_capture_id", low=1)
+                    except _RequestError:
+                        return False
+                    route = "item"
+                else:
+                    return False
+
+                store = getattr(parent.backend, "capture_store", None)
+                if store is None:
+                    self._send_json(409, {"error": "capture_hotkey_disabled"})
                     return True
 
-                tail = path[len("/captures/"):]
-                if tail == "next":
-                    if store is None:
-                        self._send_json(409, {"error": "capture_hotkey_disabled"})
-                        return True
-                    qs = parse_qs(query, keep_blank_values=True)
-                    try:
-                        fmt, quality = self._parse_image_format(qs)
-                        raw_after = qs.get("after_id", ["0"])[0].strip().lower()
-                        if raw_after == "latest":
-                            after_id: int | None = None
-                        else:
-                            after_id = self._parse_uint(raw_after, "invalid_after_id")
-                        wait_ms = self._parse_uint(
-                            qs.get("wait_ms", ["30000"])[0], "invalid_wait_ms", low=0, high=60000
-                        )
-                    except _RequestError as exc:
-                        self._send_json(exc.code, {"error": exc.reason})
-                        return True
-                    if not parent._capture_waiters.acquire(blocking=False):
-                        self._send_json(503, {"error": "capture_wait_busy"})
-                        return True
-                    try:
-                        record, missed, stopped = store.wait_next(after_id, wait_ms, parent._closing)
-                    finally:
-                        parent._capture_waiters.release()
-                    if stopped or parent._closing.is_set():
-                        self.close_connection = True
-                        self._send_json(503, {"error": "service_stopping"})
-                        return True
-                    if record is None:
-                        stop_hdr = "1" if parent.backend.is_emergency_stop_pressed() else "0"
-                        self._send_empty(
-                            204,
-                            {"X-Emergency-Stop": stop_hdr, "X-Last-Capture-Id": str(store.last_id)},
-                        )
-                        return True
-                    self._send_capture_record(store, record, fmt, quality, missed=missed)
-                    return True
-
-                if tail.isascii() and tail.isdecimal() and len(tail) <= 19 and int(tail) >= 1:
-                    if store is None:
-                        self._send_json(409, {"error": "capture_hotkey_disabled"})
-                        return True
-                    qs = parse_qs(query, keep_blank_values=True)
-                    try:
-                        fmt, quality = self._parse_image_format(qs)
-                    except _RequestError as exc:
-                        self._send_json(exc.code, {"error": exc.reason})
-                        return True
-                    record = store.get_record(int(tail))
-                    if record is None:
-                        self._send_json(404, {"error": "capture_not_found"})
-                        return True
-                    self._send_capture_record(store, record, fmt, quality)
-                    return True
-
-                return False
+                qs = parse_qs(query, keep_blank_values=True)
+                try:
+                    if route == "list":
+                        self._handle_captures_list(store, qs)
+                    elif route == "next":
+                        self._handle_captures_next(store, qs)
+                    else:
+                        assert capture_id is not None
+                        self._handle_capture_item(store, capture_id, qs)
+                except _RequestError as exc:
+                    self._send_json(exc.code, {"error": exc.reason})
+                return True
 
             def do_GET(self) -> None:  # noqa: N802
                 if not self._authorized():

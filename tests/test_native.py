@@ -254,7 +254,7 @@ def test_native_preview(display_target):
                     reason="requires opt-in interactive Windows desktop")
 def test_native_hotkey_registration_and_conflict():
     from win_screen_bridge import _win32 as n
-    from win_screen_bridge.captures import parse_hotkeys
+    from win_screen_bridge.hotkeys import parse_hotkeys
 
     specs = parse_hotkeys(["ctrl+alt+shift+f11"])
     first = n.HotkeyListener(specs, lambda _spec: None)

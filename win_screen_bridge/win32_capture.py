@@ -15,8 +15,9 @@ from typing import NamedTuple, Protocol, Sequence
 
 from PIL import Image
 
-from .captures import CaptureStore, HotkeySpec, default_capture_dir, parse_hotkeys
+from .captures import CaptureStore, default_capture_dir
 from .display import DEFAULT_TTL, indicator_layer
+from .hotkeys import HotkeySpec, parse_hotkeys
 
 if sys.platform == "win32":
     from . import _win32 as native
@@ -120,49 +121,29 @@ class Win32WindowBackend:
         self.preview_base = (preview_base or "capture") if display_mode == "preview" else None
         self._display = None
         self._overlay = None
-        self.capture_store: CaptureStore | None = None
-        self._hotkey_listener = None
-        self._hotkey_worker: threading.Thread | None = None
-        self._hotkey_queue: Queue[HotkeySpec | None] | None = None
-        self._last_hotkey_at: dict[str, float] = {}
+        self._hotkeys: _HotkeyCapturer | None = None
         self.hotkey_debounce_s = 0.15
-        if capture_indicator == "on" or display_mode == "overlay":
-            self._overlay = _Overlay(self)
-        if display_mode == "overlay":
-            self._display = self._overlay
-        elif display_mode == "preview":
-            try:
+        self._watcher: threading.Thread | None = None
+        try:
+            if capture_indicator == "on" or display_mode == "overlay":
+                self._overlay = _Overlay(self)
+            if display_mode == "overlay":
+                self._display = self._overlay
+            elif display_mode == "preview":
                 self._display = _Preview(self)
                 self._display.start_capture()
-            except Exception:
-                self._closed.set()
-                if self._overlay:
-                    self._overlay.close()
-                raise
-        if self.hotkeys:
-            try:
+            if self.hotkeys:
                 target_dir = Path(capture_dir) if capture_dir is not None else default_capture_dir()
-                self.capture_store = CaptureStore(target_dir)
-                self._hotkey_queue = Queue(maxsize=32)
-                self._hotkey_worker = threading.Thread(
-                    target=self._run_hotkey_captures,
-                    name="bridge-hotkey-capture",
-                    daemon=True,
-                )
-                self._hotkey_worker.start()
-                self._hotkey_listener = native.HotkeyListener(self.hotkeys, self._on_hotkey)
-            except Exception:
-                self._closed.set()
-                self._stop_hotkey_worker()
-                if self.capture_store is not None:
-                    self.capture_store.close()
-                if self._display:
-                    self._display.close()
-                if self._overlay and self._overlay is not self._display:
-                    self._overlay.close()
-                raise
+                self._hotkeys = _HotkeyCapturer(self, self.hotkeys, target_dir)
+        except Exception:
+            self._close_resources()
+            raise
         self._watcher = threading.Thread(target=self._watch_keys, name="bridge-stop", daemon=True)
         self._watcher.start()
+
+    @property
+    def capture_store(self) -> CaptureStore | None:
+        return self._hotkeys.store if self._hotkeys is not None else None
 
     def _watch_keys(self) -> None:
         try:
@@ -177,86 +158,20 @@ class Win32WindowBackend:
             self._stop.set()
         return self._stop.is_set()
 
-    def _on_hotkey(self, spec: HotkeySpec) -> None:
-        if self._closed.is_set() or self._hotkey_queue is None:
-            return
-        now = time.monotonic()
-        if now - self._last_hotkey_at.get(spec.raw, -1e9) < self.hotkey_debounce_s:
-            return
-        self._last_hotkey_at[spec.raw] = now
-        try:
-            self._hotkey_queue.put_nowait(spec)
-        except Full:
-            self._hotkey_capture_failed(spec, "capture_queue_full")
-
-    def _run_hotkey_captures(self) -> None:
-        assert self._hotkey_queue is not None
-        while not self._closed.is_set():
-            spec = self._hotkey_queue.get()
-            if spec is None or self._closed.is_set():
-                return
-            self._handle_hotkey_capture(spec)
-
-    def _handle_hotkey_capture(self, spec: HotkeySpec) -> None:
-        if self.capture_store is None:
-            return
-        try:
-            image = self.capture_image()
-        except TargetUnavailable as exc:
-            self._hotkey_capture_failed(spec, str(exc))
-            return
-        except Exception:
-            self._hotkey_capture_failed(spec, "capture_failed")
-            return
-        if image is None:
-            self._hotkey_capture_failed(spec, "target_covered")
-            return
-        try:
-            self.capture_store.save(
-                image,
-                hotkey=spec.raw,
-                label=spec.label,
-                target=self.describe(),
-            )
-        except Exception:
-            self._hotkey_capture_failed(spec, "save_failed")
-
-    def _hotkey_capture_failed(self, spec: HotkeySpec, reason: str) -> None:
-        print(f"[hotkey {spec.raw}] capture failed: {reason}", file=sys.stderr)
-        try:
-            native.beep()
-        except Exception:
-            pass
-        if self.capture_store is not None:
-            self.capture_store.record_error(reason)
-
-    def _stop_hotkey_worker(self) -> None:
-        if self._hotkey_queue is not None:
-            while True:
-                try:
-                    self._hotkey_queue.get_nowait()
-                except Empty:
-                    break
-            try:
-                self._hotkey_queue.put_nowait(None)
-            except Full:
-                pass
-        if self._hotkey_worker is not None and self._hotkey_worker.is_alive():
-            self._hotkey_worker.join(timeout=2)
-
-    def close(self) -> None:
-        self._stop.set()
+    def _close_resources(self) -> None:
         self._closed.set()
-        if self._hotkey_listener is not None:
-            self._hotkey_listener.close()
-        self._stop_hotkey_worker()
-        if self.capture_store is not None:
-            self.capture_store.close()
+        if self._hotkeys is not None:
+            self._hotkeys.close()
         if self._display:
             self._display.close()
         if self._overlay and self._overlay is not self._display:
             self._overlay.close()
-        self._watcher.join(timeout=1)
+
+    def close(self) -> None:
+        self._stop.set()
+        self._close_resources()
+        if self._watcher is not None:
+            self._watcher.join(timeout=1)
         # Allow a pending button-up to complete before the process exits.
         with self._input_lock:
             pass
@@ -316,7 +231,7 @@ class Win32WindowBackend:
                     display_mode=self.display_mode,
                     display_visible=bool(self._display and self._display.visible.is_set()),
                     preview_base=self.preview_base,
-                    hotkeys=[{"hotkey": h.raw, "label": h.label} for h in self.hotkeys],
+                    hotkeys=[{"hotkey": h.combo, "label": h.label} for h in self.hotkeys],
                     capture_store=self.capture_store.status() if self.capture_store else None,
                     click_mode=self.click_mode, click_allowed=reason is None, reason=reason)
 
@@ -485,6 +400,101 @@ class Win32WindowBackend:
 
     def describe(self) -> str:
         return f"win32:hwnd=0x{self.hwnd:x} ({self.title_substring})"
+
+
+class _HotkeyCapturer:
+    """Capture and persist frames on a worker thread when global hotkeys fire."""
+
+    def __init__(
+        self,
+        backend: Win32WindowBackend,
+        hotkeys: tuple[HotkeySpec, ...],
+        directory: Path,
+    ) -> None:
+        self.backend = backend
+        self.store = CaptureStore(directory)
+        self._closed = threading.Event()
+        self._queue: Queue[HotkeySpec | None] = Queue(maxsize=32)
+        self._last_at: dict[str, float] = {}
+        self._listener = None
+        self._worker = threading.Thread(
+            target=self._run,
+            name="bridge-hotkey-capture",
+            daemon=True,
+        )
+        self._worker.start()
+        try:
+            self._listener = native.HotkeyListener(hotkeys, self._on_hotkey)
+        except Exception:
+            self.close()
+            raise
+
+    def _on_hotkey(self, spec: HotkeySpec) -> None:
+        if self._closed.is_set() or self.backend._closed.is_set():
+            return
+        now = time.monotonic()
+        if now - self._last_at.get(spec.combo, -1e9) < self.backend.hotkey_debounce_s:
+            return
+        self._last_at[spec.combo] = now
+        try:
+            self._queue.put_nowait(spec)
+        except Full:
+            self._failed(spec, "capture_queue_full")
+
+    def _run(self) -> None:
+        while not self._closed.is_set() and not self.backend._closed.is_set():
+            spec = self._queue.get()
+            if spec is None or self._closed.is_set() or self.backend._closed.is_set():
+                return
+            self._capture(spec)
+
+    def _capture(self, spec: HotkeySpec) -> None:
+        try:
+            image = self.backend.capture_image()
+        except TargetUnavailable as exc:
+            self._failed(spec, str(exc))
+            return
+        except Exception:
+            self._failed(spec, "capture_failed")
+            return
+        if image is None:
+            self._failed(spec, "target_covered")
+            return
+        try:
+            self.store.save(
+                image,
+                hotkey=spec.combo,
+                label=spec.label,
+                target=self.backend.describe(),
+            )
+        except Exception:
+            self._failed(spec, "save_failed")
+
+    def _failed(self, spec: HotkeySpec, reason: str) -> None:
+        print(f"[hotkey {spec.combo}] capture failed: {reason}", file=sys.stderr)
+        try:
+            native.beep()
+        except Exception:
+            pass
+        self.store.record_error(reason)
+
+    def close(self) -> None:
+        self._closed.set()
+        if self._listener is not None:
+            self._listener.close()
+            self._listener = None
+        while True:
+            try:
+                self._queue.get_nowait()
+            except Empty:
+                break
+        try:
+            self._queue.put_nowait(None)
+        except Full:
+            pass
+        if self._worker.is_alive():
+            self._worker.join(timeout=2)
+        self.store.close()
 
 
 class _Display:

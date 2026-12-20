@@ -458,15 +458,15 @@ class HotkeyListener:
         registered: dict[int, object] = {}
         try:
             for idx, spec in enumerate(self._hotkeys, start=1):
-                if not _register_hotkey(None, idx, spec.modifiers | 0x4000, spec.vk):
+                if not _register_hotkey(None, idx, spec.modifiers | 0x4000, spec.vk):  # MOD_NOREPEAT
                     err = c.get_last_error()
                     if err == 1409:  # ERROR_HOTKEY_ALREADY_REGISTERED
                         raise RuntimeError(
-                            f"Hotkey {spec.raw!r} is already registered by another application; "
+                            f"Hotkey {spec.combo!r} is already registered by another application; "
                             f"choose a different --hotkey"
                         )
                     raise RuntimeError(
-                        f"Cannot register hotkey {spec.raw!r}: Win32 error {err}"
+                        f"Cannot register hotkey {spec.combo!r}: Win32 error {err}"
                     )
                 registered[idx] = spec
         except Exception as exc:

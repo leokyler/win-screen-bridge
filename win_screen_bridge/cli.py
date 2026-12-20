@@ -117,7 +117,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
               f"ESC / F12 locks the emergency stop until restart.")
         if isinstance(backend, Win32WindowBackend) and backend.hotkeys and backend.capture_store:
             keys = ", ".join(
-                f"{h.raw}:{h.label}" if h.label else h.raw for h in backend.hotkeys
+                f"{h.combo}:{h.label}" if h.label else h.combo for h in backend.hotkeys
             )
             print(f"Hotkeys [{keys}] -> {backend.capture_store.directory}")
     print("Press Ctrl+C to stop.")

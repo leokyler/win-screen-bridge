@@ -9,54 +9,21 @@ import json
 from pathlib import Path
 import threading
 import time
-from unittest.mock import Mock
 
 from PIL import Image
 import pytest
 
-from win_screen_bridge import win32_capture as cap
-from win_screen_bridge.captures import (
-    CaptureStore,
+from tests.conftest import wait_for
+from win_screen_bridge.captures import CaptureStore, default_capture_dir
+from win_screen_bridge.cli import build_parser, main
+from win_screen_bridge.hotkeys import (
     MOD_ALT,
     MOD_CONTROL,
     MOD_SHIFT,
-    default_capture_dir,
     parse_hotkey,
     parse_hotkeys,
 )
-from win_screen_bridge.cli import build_parser, main
 from win_screen_bridge.server import BridgeServer
-
-
-@pytest.fixture
-def desktop(monkeypatch):
-    api = Mock()
-    api.owner.return_value = (7, 8)
-    api.title.return_value = "fixture"
-    api.windows.return_value = [{"title": "fixture", "hwnd": 42}]
-    api.client_rect.return_value = (10, 20, 120, 80)
-    api.visible.return_value = True
-    api.covered.return_value = False
-    api.stop_pressed.return_value = False
-    api.hit.return_value = 43
-    api.cursor.return_value = (30, 40)
-    api.capture.return_value = Image.new("RGB", (120, 80), (10, 20, 30))
-    api.mouse.return_value = True
-    api.post.return_value = True
-
-    monkeypatch.setattr(cap, "native", api, raising=False)
-    monkeypatch.setattr(cap.sys, "platform", "win32")
-    backends = []
-
-    def make(**kw):
-        kw.setdefault("capture_indicator", "off")
-        backend = cap.Win32WindowBackend("fixture", click_hold_ms=1, **kw)
-        backends.append(backend)
-        return backend
-
-    yield api, make
-    for b in backends:
-        b.close()
 
 
 def _get(server, path, token=""):
@@ -68,32 +35,25 @@ def _get(server, path, token=""):
         return resp.status, dict(resp.getheaders()), body
 
 
-def _wait_for(predicate, timeout=2.0):
-    end = time.monotonic() + timeout
-    while not predicate():
-        assert time.monotonic() < end
-        time.sleep(0.01)
-
-
 def test_parse_hotkey_valid_and_canonical():
     spec = parse_hotkey("Shift+Control+S")
-    assert spec.raw == "ctrl+shift+s"
+    assert spec.combo == "ctrl+shift+s"
     assert spec.label == ""
     assert spec.modifiers == (MOD_CONTROL | MOD_SHIFT)
     assert spec.vk == ord("S")
 
     labeled = parse_hotkey("alt+1:battle_end")
-    assert labeled.raw == "alt+1"
+    assert labeled.combo == "alt+1"
     assert labeled.label == "battle_end"
     assert labeled.modifiers == MOD_ALT
     assert labeled.vk == ord("1")
 
     aliased = parse_hotkey("Ctrl+PgUp:log-1.0")
-    assert aliased.raw == "ctrl+pageup"
+    assert aliased.combo == "ctrl+pageup"
     assert aliased.label == "log-1.0"
 
     specs = parse_hotkeys(["alt+1:score", "ctrl+alt+f8"])
-    assert [s.raw for s in specs] == ["alt+1", "ctrl+alt+f8"]
+    assert [s.combo for s in specs] == ["alt+1", "ctrl+alt+f8"]
 
 
 @pytest.mark.parametrize(
@@ -195,7 +155,7 @@ def test_cli_hotkey_and_default_capture_dir(desktop, tmp_path, monkeypatch):
     Image.new("RGB", (10, 10)).save(tmp_path / "sample.png")
     assert main(["serve", "--replay", str(tmp_path / "sample.png"), "--hotkey", "alt+s"]) == 2
 
-    backend = make(hotkeys=["alt+s"])
+    backend = make(hotkeys=["alt+s"], capture_indicator="off")
     assert backend.capture_store is not None
     assert backend.capture_store.directory == (tmp_path / ".win-screen-bridge" / "captures").resolve()
     api.HotkeyListener.assert_called_once()
@@ -204,7 +164,11 @@ def test_cli_hotkey_and_default_capture_dir(desktop, tmp_path, monkeypatch):
 def test_hotkey_trigger_long_poll_list_and_by_id(desktop, tmp_path):
     api, make = desktop
     capture_dir = tmp_path / "saved"
-    backend = make(hotkeys=["alt+1:score", "ctrl+shift+s"], capture_dir=capture_dir)
+    backend = make(
+        hotkeys=["alt+1:score", "ctrl+shift+s"],
+        capture_dir=capture_dir,
+        capture_indicator="off",
+    )
     backend.hotkey_debounce_s = 0
     on_trigger = api.HotkeyListener.call_args.args[1]
     spec_score, spec_plain = backend.hotkeys
@@ -249,7 +213,7 @@ def test_hotkey_trigger_long_poll_list_and_by_id(desktop, tmp_path):
         # Trigger a second hotkey while client is busy; sequential fetch retrieves it without loss
         api.capture.return_value = Image.new("RGB", (120, 80), (44, 55, 66))
         on_trigger(spec_plain)
-        _wait_for(lambda: backend.capture_store.last_id == 2)
+        wait_for(lambda: backend.capture_store.last_id == 2)
 
         code, headers, body = _get(
             server, "/captures/next?after_id=1&wait_ms=1000&format=jpeg&quality=90", token="secret"
@@ -302,7 +266,7 @@ def test_hotkey_trigger_long_poll_list_and_by_id(desktop, tmp_path):
 
 def test_captures_disabled_and_validation_errors(desktop, tmp_path):
     _, make = desktop
-    with BridgeServer(make(), port=0) as server:
+    with BridgeServer(make(capture_indicator="off"), port=0) as server:
         for route in ("/captures", "/captures/next", "/captures/1"):
             code, _, body = _get(server, route)
             assert code == 409
@@ -311,7 +275,9 @@ def test_captures_disabled_and_validation_errors(desktop, tmp_path):
         assert status["hotkeys"] == []
         assert status["capture_store"] is None
 
-    with BridgeServer(make(hotkeys=["alt+s"], capture_dir=tmp_path / "c"), port=0) as server:
+    with BridgeServer(
+        make(hotkeys=["alt+s"], capture_dir=tmp_path / "c", capture_indicator="off"), port=0
+    ) as server:
         for bad in (
             "/captures?after_id=-1",
             "/captures?limit=0",
@@ -327,12 +293,12 @@ def test_captures_disabled_and_validation_errors(desktop, tmp_path):
 
 def test_hotkey_failure_records_error_beeps_and_does_not_save(desktop, tmp_path, capsys):
     api, make = desktop
-    backend = make(hotkeys=["alt+s"], capture_dir=tmp_path / "c")
+    backend = make(hotkeys=["alt+s"], capture_dir=tmp_path / "c", capture_indicator="off")
     on_trigger = api.HotkeyListener.call_args.args[1]
     api.covered.return_value = True
 
     on_trigger(backend.hotkeys[0])
-    _wait_for(lambda: backend.capture_store.status()["error_count"] == 1)
+    wait_for(lambda: backend.capture_store.status()["error_count"] == 1)
 
     st = backend.capture_store.status()
     assert st["count"] == 0
@@ -351,7 +317,7 @@ def test_hotkey_conflict_cleans_up_on_startup(desktop, tmp_path):
 
 def test_capture_waiters_bounded_and_unblocked_on_close(desktop, tmp_path):
     _, make = desktop
-    backend = make(hotkeys=["alt+s"], capture_dir=tmp_path / "c")
+    backend = make(hotkeys=["alt+s"], capture_dir=tmp_path / "c", capture_indicator="off")
     server = BridgeServer(backend, port=0)
     server.start_in_thread()
     results = []
@@ -362,7 +328,7 @@ def test_capture_waiters_bounded_and_unblocked_on_close(desktop, tmp_path):
     threads = [threading.Thread(target=wait_one, daemon=True) for _ in range(4)]
     for t in threads:
         t.start()
-    _wait_for(lambda: server._capture_waiters._value == 0)
+    wait_for(lambda: server._capture_waiters._value == 0)
 
     # 5th concurrent waiter gets 503 while /status stays healthy
     code, _, body = _get(server, "/captures/next?after_id=0&wait_ms=1000")

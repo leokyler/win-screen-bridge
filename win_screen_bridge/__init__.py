@@ -1,6 +1,7 @@
 """Standalone Windows window capture & input HTTP bridge."""
 
-from .captures import CaptureRecord, CaptureStore, HotkeySpec, default_capture_dir, parse_hotkey, parse_hotkeys
+from .captures import CaptureRecord, CaptureStore, default_capture_dir
+from .hotkeys import HotkeySpec, parse_hotkey, parse_hotkeys
 from .server import BridgeServer
 from .win32_capture import CaptureBackend, Win32WindowBackend, list_visible_windows
 
