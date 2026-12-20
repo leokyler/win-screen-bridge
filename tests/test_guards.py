@@ -86,14 +86,14 @@ def test_curved_move_and_pause_before_press(desktop, monkeypatch):
     api, make = desktop
     b = make(capture_indicator="off", click_radius=0)
     clock = Mock()
-    clock.monotonic.return_value = 0.0
+    clock.perf_counter.return_value = 0.0
     monkeypatch.setattr(cap, "time", clock)
     monkeypatch.setattr(cap, "random", Mock(uniform=lambda low, high: high))
     waits = []
 
     def advance(seconds):
         waits.append(seconds)
-        clock.monotonic.return_value += seconds
+        clock.perf_counter.return_value += seconds
         return False
 
     monkeypatch.setattr(b._stop, "wait", advance)

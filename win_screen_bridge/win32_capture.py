@@ -288,13 +288,13 @@ class Win32WindowBackend:
         dx, dy = end[0] - start[0], end[1] - start[1]
         cx = min(area.x + area.width - 1, max(area.x, start[0] + dx / 2 - dy * bend))
         cy = min(area.y + area.height - 1, max(area.y, start[1] + dy / 2 + dx * bend))
-        began = time.monotonic()
+        began = time.perf_counter()
         previous = start
         while previous != end:
-            elapsed = time.monotonic() - began
+            elapsed = time.perf_counter() - began
             if elapsed < duration and self._stop.wait(min(1 / 120, duration - elapsed)):
                 return "emergency_stopped"
-            t = min(1.0, (time.monotonic() - began) / duration) if duration else 1.0
+            t = min(1.0, (time.perf_counter() - began) / duration) if duration else 1.0
             # Peak speed at one third of the trip, then a longer approach.
             p = t * t * (6 - 8 * t + 3 * t * t)
             q = 1 - p
@@ -328,7 +328,7 @@ class Win32WindowBackend:
         if not self._input_lock.acquire(blocking=False):
             return "busy"
         try:
-            began = time.monotonic()
+            began = time.perf_counter()
             move = delay = 0.0
             if self.is_emergency_stop_pressed():
                 return "emergency_stopped"
@@ -351,15 +351,15 @@ class Win32WindowBackend:
                 if start is None:
                     return "cursor_outside"
                 px, py = self._click_point(area, px, py, child)
-                moving = time.monotonic()
+                moving = time.perf_counter()
                 if reason := self._move_cursor(area, start, (px, py)):
                     return reason
-                arrived = time.monotonic()
+                arrived = time.perf_counter()
                 move = arrived - moving
                 pause = self.click_delay_ms * random.uniform(1 - DELAY_JITTER, 1 + DELAY_JITTER)
                 if self._stop.wait(pause / 1000):
                     return "emergency_stopped"
-                delay = time.monotonic() - arrived
+                delay = time.perf_counter() - arrived
                 emit = partial(native.mouse, button)
             else:
                 target = native.message_target(child, px, py, button)
@@ -381,15 +381,15 @@ class Win32WindowBackend:
             if not emit(True):
                 return "input_failed"
             try:
-                pressed = time.monotonic()
+                pressed = time.perf_counter()
                 self._stop.wait(self.click_hold_ms / 1000)
-                hold = time.monotonic() - pressed
+                hold = time.perf_counter() - pressed
             finally:
                 released = emit(False)
             if not released:
                 self._stop.set()
                 return "release_failed"
-            timings = dict(move=move, delay=delay, hold=hold, total=time.monotonic() - began)
+            timings = dict(move=move, delay=delay, hold=hold, total=time.perf_counter() - began)
             return {
                 "requested": {"x": x, "y": y},
                 "actual": {"x": px - area.x, "y": py - area.y},
